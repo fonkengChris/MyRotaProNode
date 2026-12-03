@@ -811,235 +811,290 @@ const parseMonday = (value) => {
   return day.isValid() && day.isoWeekday() === 1 ? day : null;
 };
 
-const overrideKey = (shiftId, userId) => `${shiftId}|${userId}`;
+const overrideKey = (shiftId, userId, targetWeek) => `${shiftId}|${userId}|${targetWeek}`;
 
-// `overrides` as a Map of shift|user -> the conflict types approved, or null if malformed.
-function parseCopyOverrides(overrides) {
+// `overrides` as a Map of shift|user|target week -> the conflict types approved, or null if
+// malformed. `defaultTarget` is used where an entry names no target week.
+function parseCopyOverrides(overrides, defaultTarget = null) {
   if (overrides === undefined || overrides === null) return new Map();
   if (!Array.isArray(overrides)) return null;
   const approved = new Map();
   for (const entry of overrides) {
+    const targetWeek = (entry && entry.target_week_start) || defaultTarget;
     const wellFormed = entry
+      && typeof targetWeek === 'string'
       && typeof entry.source_shift_id === 'string'
       && typeof entry.user_id === 'string'
       && Array.isArray(entry.conflict_types)
       && entry.conflict_types.every((type) => typeof type === 'string');
     if (!wellFormed) return null;
-    approved.set(overrideKey(entry.source_shift_id, entry.user_id), new Set(entry.conflict_types));
+    approved.set(overrideKey(entry.source_shift_id, entry.user_id, targetWeek), new Set(entry.conflict_types));
   }
   return approved;
 }
 
-// Copy a home's Mon–Sun week of shifts and their staff to another week up to MAX_COPY_WEEKS away
-// in either direction (the following week by default). A shift already in that week with the same
-// details is filled rather than doubled, so re-running is safe. Staff are re-checked against the
-// target week's rules: anyone who fails stays off the copy and is reported, unless `overrides`
-// approves every rule they break and the requester may waive them. Past approvals, flags and
-// attendance are not carried over. With `preview` nothing is saved and nobody is notified.
+// Read a copy's source week and target weeks (earliest first), or { error } to send as a 400.
+function parseCopyWeeks(weekStart, targetWeekStarts) {
+  const monday = parseMonday(weekStart);
+  if (!monday) return { error: 'week_start must be a Monday in YYYY-MM-DD format' };
+  const targets = targetWeekStarts.map((value) => (value === undefined ? monday.clone().add(7, 'days') : parseMonday(value)));
+  if (targets.some((target) => !target)) {
+    return { error: 'target_week_start must be a Monday in YYYY-MM-DD format' };
+  }
+  const offsets = targets.map((target) => target.diff(monday, 'days'));
+  if (offsets.includes(0)) return { error: 'A week cannot be copied to itself' };
+  if (offsets.some((offset) => Math.abs(offset) > MAX_COPY_WEEKS * 7)) {
+    return { error: `Weeks can only be copied up to ${MAX_COPY_WEEKS} weeks ahead or behind` };
+  }
+  if (new Set(offsets).size !== offsets.length) return { error: 'Each target week can only be listed once' };
+  return { monday, targets: targets.sort((a, b) => a - b) };
+}
+
+// Copy a home's Mon–Sun week of shifts and their staff to another week. A shift already in that
+// week with the same details is filled rather than doubled, so re-running is safe. Staff are
+// re-checked against the target week's rules: anyone who fails stays off the copy and is reported,
+// unless `overrides` approves every rule they break and the requester may waive them. Past
+// approvals, flags and attendance are not carried over. With `preview` nothing is saved and nobody
+// is notified; `plannedByUser` then holds what each person would already have been given, and is
+// shared between target weeks so clashes between them are found.
+async function copyWeek(req, { homeId, monday, targetMonday, includeUnassigned, preview, overrides, plannedByUser }) {
+  const dayOffset = targetMonday.diff(monday, 'days');
+  const targetDate = (date) => moment.utc(date, 'YYYY-MM-DD').add(dayOffset, 'days').format('YYYY-MM-DD');
+  const weekDates = (start) => ({ $gte: start.format('YYYY-MM-DD'), $lte: start.clone().add(6, 'days').format('YYYY-MM-DD') });
+  const isAllocated = (a) => a.status !== 'declined';
+  const hasStaff = (shift) => shift.assigned_staff.some(isAllocated);
+
+  const [sourceShifts, existingShifts] = await Promise.all([
+    Shift.find({ home_id: homeId, is_active: true, date: weekDates(monday) }),
+    Shift.find({ home_id: homeId, is_active: true, date: weekDates(targetMonday) }),
+  ]);
+  // Background shifts go first: a copied 1-to-1 is judged against its staff member's background
+  // shift. Staffed ones then go before unstaffed, so they get first pick of a matching shift.
+  const toCopy = sourceShifts
+    .filter((shift) => includeUnassigned || hasStaff(shift))
+    .sort((a, b) => isOneToOne(a) - isOneToOne(b)
+      || hasStaff(b) - hasStaff(a)
+      || `${a.date} ${a.start_time}`.localeCompare(`${b.date} ${b.start_time}`));
+
+  const staffIds = toCopy.flatMap((shift) => shift.assigned_staff.map((a) => a.user_id));
+  const staff = await User.find({ _id: { $in: staffIds } }).select('name is_active').lean();
+  const staffById = new Map(staff.map((member) => [String(member._id), member]));
+
+  // Each existing shift can stand in for only one source shift (identical shifts can coexist).
+  const unmatched = new Map();
+  for (const shift of existingShifts) {
+    const key = shiftMatchKey(shift);
+    unmatched.set(key, [...(unmatched.get(key) || []), shift]);
+  }
+
+  const { manual_assign_cap: capPolicy } = await SolverSettings.getSettings();
+  const now = new Date();
+  const result = {
+    preview,
+    source_week_start: monday.format('YYYY-MM-DD'),
+    target_week_start: targetMonday.format('YYYY-MM-DD'),
+    source_shifts: toCopy.length,
+    target_existing_shifts: existingShifts.length,
+    shifts_created: 0,
+    shifts_updated: 0,
+    assignments_copied: 0,
+    assignments_overridden: 0,
+    draft_assignments: 0,
+    skipped: [],
+  };
+
+  for (const source of toCopy) {
+    const sourceId = String(source._id);
+    const fields = {
+      home_id: source.home_id,
+      service_id: source.service_id,
+      service_user_id: source.service_user_id,
+      date: targetDate(source.date),
+      start_time: source.start_time,
+      end_time: source.end_time,
+      shift_type: source.shift_type,
+      required_staff_count: source.required_staff_count,
+      notes: source.notes,
+    };
+    const skip = (reason, { userId = null, staffName = null, messages = [reason], conflictTypes = [], overridable = false } = {}) =>
+      result.skipped.push({
+        source_shift_id: sourceId,
+        target_week_start: result.target_week_start,
+        user_id: userId,
+        date: fields.date,
+        start_time: fields.start_time,
+        end_time: fields.end_time,
+        shift_type: fields.shift_type,
+        staff_name: staffName,
+        reason,
+        messages,
+        conflict_types: conflictTypes,
+        overridable,
+      });
+
+    // The scheduler would immediately mark these missed, so a past or part-gone week keeps
+    // only what's ahead.
+    if (shiftStartDate(fields) < now) {
+      skip('This shift has already started');
+      continue;
+    }
+    const ruleError = await checkOneToOneRules(req, fields, null);
+    if (ruleError) {
+      skip((ruleError.details && ruleError.details[0]) || ruleError.error);
+      continue;
+    }
+
+    const target = (unmatched.get(shiftMatchKey(fields)) || []).shift() || new Shift(fields);
+    const isNew = target.isNew;
+    const added = [];
+    // Copies are drafts when the target week is still a draft, or when the copied assignment was.
+    const targetDraft = await draftContextForShift(fields)
+      || (preview && result.draft_assignments > 0 ? { is_draft: true, draft_timetable_id: null } : null);
+    for (const assignment of source.assigned_staff.filter(isAllocated)) {
+      const userId = String(assignment.user_id);
+      const member = staffById.get(userId);
+      if (!member || !member.is_active) {
+        skip('No longer an active staff member', { userId, staffName: member ? member.name : 'Unknown' });
+        continue;
+      }
+      if (target.assigned_staff.some((a) => String(a.user_id) === userId)) continue;
+
+      const evaluate = (override) => evaluateAssignment({
+        shift: target, userId, currentUser: req.user, override, capPolicy, plannedShifts: plannedByUser.get(userId),
+      });
+      let decision = await evaluate(false);
+      let overridden = false;
+      const refusal = decision.error && decision.error.body;
+      const broken = (refusal && refusal.overridableConflicts) || [];
+      const approvedTypes = overrides.get(overrideKey(sourceId, userId, result.target_week_start));
+      // Only rules the approver was shown are waived; a new one that has appeared since still blocks.
+      if (refusal && refusal.overridable && approvedTypes && broken.every((c) => approvedTypes.has(c.conflictType))) {
+        decision = await evaluate(true);
+        overridden = !decision.error;
+      }
+      if (decision.error) {
+        const { body } = decision.error;
+        skip(body.message || body.error, {
+          userId,
+          staffName: member.name,
+          messages: broken.length > 1 ? broken.map((c) => c.message) : undefined,
+          conflictTypes: broken.length > 0
+            ? broken.map((c) => c.conflictType)
+            : [body.conflict && body.conflict.conflictType].filter(Boolean),
+          overridable: !!body.overridable,
+        });
+      } else if (decision.pendingReasons.length > 0) {
+        skip(decision.pendingReasons.join('; '), { userId, staffName: member.name, messages: decision.pendingReasons });
+      } else {
+        const draft = targetDraft || (isDraftAssignment(assignment) ? { is_draft: true, draft_timetable_id: null } : null);
+        target.assignStaff(userId, assignment.note, {
+          hours_cap_exception_status: decision.capExceptionStatus,
+          hours_cap_exception_hours: decision.capExceptionHours,
+          ...draft,
+        });
+        added.push({ userId, draft: !!draft, overridden });
+      }
+    }
+
+    if (isNew || added.length > 0) {
+      try {
+        if (preview) await target.validate();
+        else await target.save();
+      } catch (error) {
+        if (error.name !== 'ValidationError') throw error;
+        skip(Object.values(error.errors).map((err) => err.message).join('; '));
+        continue;
+      }
+      if (isNew) result.shifts_created += 1;
+      else result.shifts_updated += 1;
+      result.assignments_copied += added.length;
+      result.assignments_overridden += added.filter((a) => a.overridden).length;
+      result.draft_assignments += added.filter((a) => a.draft).length;
+      if (preview) {
+        for (const { userId } of added) {
+          plannedByUser.set(userId, [...(plannedByUser.get(userId) || []), target]);
+        }
+      } else {
+        queueShiftChanges(
+          req.user._id,
+          added.filter((a) => !a.draft).map(({ userId }) => ({ userId, shift: target, kind: 'assigned' }))
+        );
+      }
+    }
+  }
+  return result;
+}
+
+const sendCopyError = (req, res, error) => {
+  console.error('Error duplicating week:', error);
+  res.status(500).json({
+    error: req.body.preview === true
+      ? 'Failed to check for conflicts. Nothing was copied.'
+      : 'Failed to copy this week. Anything already copied was kept, so it is safe to try again.',
+  });
+};
+
+// Validate a copy request, run it for each target week and return the per-week results, or send
+// the error and return null.
+async function runCopy(req, res, targetWeekStarts, defaultToOnlyTarget) {
+  const { home_id: homeId, week_start: weekStart } = req.body;
+  if (typeof homeId !== 'string' || !mongoose.Types.ObjectId.isValid(homeId)) {
+    res.status(400).json({ error: 'Valid home_id is required' });
+    return null;
+  }
+  const { error, monday, targets } = parseCopyWeeks(weekStart, targetWeekStarts);
+  if (error) {
+    res.status(400).json({ error });
+    return null;
+  }
+  const overrides = parseCopyOverrides(req.body.overrides, defaultToOnlyTarget ? targets[0].format('YYYY-MM-DD') : null);
+  if (!overrides) {
+    res.status(400).json({ error: 'overrides must list source_shift_id, user_id, target_week_start and conflict_types' });
+    return null;
+  }
+  if (keyWorkerOutOfScope(req.user, 'rota', homeId)) {
+    res.status(403).json(OUT_OF_SCOPE);
+    return null;
+  }
+  const plannedByUser = new Map();
+  const results = [];
+  // One at a time, earliest first: each week is checked against what the previous ones gave people.
+  for (const targetMonday of targets) {
+    results.push(await copyWeek(req, {
+      homeId,
+      monday,
+      targetMonday,
+      includeUnassigned: req.body.include_unassigned === true,
+      preview: req.body.preview === true,
+      overrides,
+      plannedByUser,
+    }));
+  }
+  return results;
+}
+
+// Copy a week to one other week up to MAX_COPY_WEEKS either side (the following week by default).
 router.post('/duplicate-week', requireRole(['admin', 'key_worker', 'senior_staff']), requireAccess('rota'), async (req, res) => {
   try {
-    const { home_id: homeId, week_start: weekStart, target_week_start: targetWeekStart } = req.body;
-    const preview = req.body.preview === true;
-    const includeUnassigned = req.body.include_unassigned === true;
-    if (typeof homeId !== 'string' || !mongoose.Types.ObjectId.isValid(homeId)) {
-      return res.status(400).json({ error: 'Valid home_id is required' });
-    }
-    const monday = parseMonday(weekStart);
-    if (!monday) {
-      return res.status(400).json({ error: 'week_start must be a Monday in YYYY-MM-DD format' });
-    }
-    const targetMonday = targetWeekStart === undefined ? monday.clone().add(7, 'days') : parseMonday(targetWeekStart);
-    if (!targetMonday) {
-      return res.status(400).json({ error: 'target_week_start must be a Monday in YYYY-MM-DD format' });
-    }
-    const dayOffset = targetMonday.diff(monday, 'days');
-    if (dayOffset === 0) {
-      return res.status(400).json({ error: 'A week cannot be copied to itself' });
-    }
-    if (Math.abs(dayOffset) > MAX_COPY_WEEKS * 7) {
-      return res.status(400).json({ error: `Weeks can only be copied up to ${MAX_COPY_WEEKS} weeks ahead or behind` });
-    }
-    const overrides = parseCopyOverrides(req.body.overrides);
-    if (!overrides) {
-      return res.status(400).json({ error: 'overrides must list source_shift_id, user_id and conflict_types' });
-    }
-    if (keyWorkerOutOfScope(req.user, 'rota', homeId)) {
-      return res.status(403).json(OUT_OF_SCOPE);
-    }
-
-    const targetDate = (date) => moment.utc(date, 'YYYY-MM-DD').add(dayOffset, 'days').format('YYYY-MM-DD');
-    const weekDates = (start) => ({ $gte: start.format('YYYY-MM-DD'), $lte: start.clone().add(6, 'days').format('YYYY-MM-DD') });
-    const isAllocated = (a) => a.status !== 'declined';
-    const hasStaff = (shift) => shift.assigned_staff.some(isAllocated);
-
-    const [sourceShifts, existingShifts] = await Promise.all([
-      Shift.find({ home_id: homeId, is_active: true, date: weekDates(monday) }),
-      Shift.find({ home_id: homeId, is_active: true, date: weekDates(targetMonday) }),
-    ]);
-    // Background shifts go first: a copied 1-to-1 is judged against its staff member's background
-    // shift. Staffed ones then go before unstaffed, so they get first pick of a matching shift.
-    const toCopy = sourceShifts
-      .filter((shift) => includeUnassigned || hasStaff(shift))
-      .sort((a, b) => isOneToOne(a) - isOneToOne(b)
-        || hasStaff(b) - hasStaff(a)
-        || `${a.date} ${a.start_time}`.localeCompare(`${b.date} ${b.start_time}`));
-
-    const staffIds = toCopy.flatMap((shift) => shift.assigned_staff.map((a) => a.user_id));
-    const staff = await User.find({ _id: { $in: staffIds } }).select('name is_active').lean();
-    const staffById = new Map(staff.map((member) => [String(member._id), member]));
-
-    // Each existing shift can stand in for only one source shift (identical shifts can coexist).
-    const unmatched = new Map();
-    for (const shift of existingShifts) {
-      const key = shiftMatchKey(shift);
-      unmatched.set(key, [...(unmatched.get(key) || []), shift]);
-    }
-
-    const { manual_assign_cap: capPolicy } = await SolverSettings.getSettings();
-    const now = new Date();
-    // Preview only: what each person would already have been given, as nothing is saved to find.
-    const plannedByUser = new Map();
-    const result = {
-      preview,
-      source_week_start: monday.format('YYYY-MM-DD'),
-      target_week_start: targetMonday.format('YYYY-MM-DD'),
-      source_shifts: toCopy.length,
-      target_existing_shifts: existingShifts.length,
-      shifts_created: 0,
-      shifts_updated: 0,
-      assignments_copied: 0,
-      assignments_overridden: 0,
-      draft_assignments: 0,
-      skipped: [],
-    };
-
-    for (const source of toCopy) {
-      const sourceId = String(source._id);
-      const fields = {
-        home_id: source.home_id,
-        service_id: source.service_id,
-        service_user_id: source.service_user_id,
-        date: targetDate(source.date),
-        start_time: source.start_time,
-        end_time: source.end_time,
-        shift_type: source.shift_type,
-        required_staff_count: source.required_staff_count,
-        notes: source.notes,
-      };
-      const skip = (reason, { userId = null, staffName = null, messages = [reason], conflictTypes = [], overridable = false } = {}) =>
-        result.skipped.push({
-          source_shift_id: sourceId,
-          user_id: userId,
-          date: fields.date,
-          start_time: fields.start_time,
-          end_time: fields.end_time,
-          shift_type: fields.shift_type,
-          staff_name: staffName,
-          reason,
-          messages,
-          conflict_types: conflictTypes,
-          overridable,
-        });
-
-      // The scheduler would immediately mark these missed, so a past or part-gone week keeps
-      // only what's ahead.
-      if (shiftStartDate(fields) < now) {
-        skip('This shift has already started');
-        continue;
-      }
-      const ruleError = await checkOneToOneRules(req, fields, null);
-      if (ruleError) {
-        skip((ruleError.details && ruleError.details[0]) || ruleError.error);
-        continue;
-      }
-
-      const target = (unmatched.get(shiftMatchKey(fields)) || []).shift() || new Shift(fields);
-      const isNew = target.isNew;
-      const added = [];
-      // Copies are drafts when the target week is still a draft, or when the copied assignment was.
-      const targetDraft = await draftContextForShift(fields)
-        || (preview && result.draft_assignments > 0 ? { is_draft: true, draft_timetable_id: null } : null);
-      for (const assignment of source.assigned_staff.filter(isAllocated)) {
-        const userId = String(assignment.user_id);
-        const member = staffById.get(userId);
-        if (!member || !member.is_active) {
-          skip('No longer an active staff member', { userId, staffName: member ? member.name : 'Unknown' });
-          continue;
-        }
-        if (target.assigned_staff.some((a) => String(a.user_id) === userId)) continue;
-
-        const evaluate = (override) => evaluateAssignment({
-          shift: target, userId, currentUser: req.user, override, capPolicy, plannedShifts: plannedByUser.get(userId),
-        });
-        let decision = await evaluate(false);
-        let overridden = false;
-        const refusal = decision.error && decision.error.body;
-        const broken = (refusal && refusal.overridableConflicts) || [];
-        const approvedTypes = overrides.get(overrideKey(sourceId, userId));
-        // Only rules the approver was shown are waived; a new one that has appeared since still blocks.
-        if (refusal && refusal.overridable && approvedTypes && broken.every((c) => approvedTypes.has(c.conflictType))) {
-          decision = await evaluate(true);
-          overridden = !decision.error;
-        }
-        if (decision.error) {
-          const { body } = decision.error;
-          skip(body.message || body.error, {
-            userId,
-            staffName: member.name,
-            messages: broken.length > 1 ? broken.map((c) => c.message) : undefined,
-            conflictTypes: broken.length > 0
-              ? broken.map((c) => c.conflictType)
-              : [body.conflict && body.conflict.conflictType].filter(Boolean),
-            overridable: !!body.overridable,
-          });
-        } else if (decision.pendingReasons.length > 0) {
-          skip(decision.pendingReasons.join('; '), { userId, staffName: member.name, messages: decision.pendingReasons });
-        } else {
-          const draft = targetDraft || (isDraftAssignment(assignment) ? { is_draft: true, draft_timetable_id: null } : null);
-          target.assignStaff(userId, assignment.note, {
-            hours_cap_exception_status: decision.capExceptionStatus,
-            hours_cap_exception_hours: decision.capExceptionHours,
-            ...draft,
-          });
-          added.push({ userId, draft: !!draft, overridden });
-        }
-      }
-
-      if (isNew || added.length > 0) {
-        try {
-          if (preview) await target.validate();
-          else await target.save();
-        } catch (error) {
-          if (error.name !== 'ValidationError') throw error;
-          skip(Object.values(error.errors).map((err) => err.message).join('; '));
-          continue;
-        }
-        if (isNew) result.shifts_created += 1;
-        else result.shifts_updated += 1;
-        result.assignments_copied += added.length;
-        result.assignments_overridden += added.filter((a) => a.overridden).length;
-        result.draft_assignments += added.filter((a) => a.draft).length;
-        if (preview) {
-          for (const { userId } of added) {
-            plannedByUser.set(userId, [...(plannedByUser.get(userId) || []), target]);
-          }
-        } else {
-          queueShiftChanges(
-            req.user._id,
-            added.filter((a) => !a.draft).map(({ userId }) => ({ userId, shift: target, kind: 'assigned' }))
-          );
-        }
-      }
-    }
-
-    res.json(result);
+    const results = await runCopy(req, res, [req.body.target_week_start], true);
+    if (results) res.json(results[0]);
   } catch (error) {
-    console.error('Error duplicating week:', error);
-    res.status(500).json({
-      error: req.body.preview === true
-        ? 'Failed to check this week. Nothing was copied.'
-        : 'Failed to copy this week. Anything already copied was kept, so it is safe to try again.',
-    });
+    sendCopyError(req, res, error);
+  }
+});
+
+// Copy a week to several weeks at once: `target_week_starts`, with a result for each.
+router.post('/copy-weeks', requireRole(['admin', 'key_worker', 'senior_staff']), requireAccess('rota'), async (req, res) => {
+  try {
+    const { target_week_starts: targets } = req.body;
+    if (!Array.isArray(targets) || targets.length === 0 || targets.length > MAX_COPY_WEEKS * 2
+      || targets.some((target) => typeof target !== 'string')) {
+      return res.status(400).json({ error: `target_week_starts must list 1 to ${MAX_COPY_WEEKS * 2} weeks` });
+    }
+    const weeks = await runCopy(req, res, targets, false);
+    if (weeks) res.json({ preview: req.body.preview === true, source_week_start: req.body.week_start, weeks });
+  } catch (error) {
+    sendCopyError(req, res, error);
   }
 });
 

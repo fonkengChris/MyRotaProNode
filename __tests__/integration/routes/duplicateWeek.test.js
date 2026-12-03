@@ -336,4 +336,63 @@ describe('POST /api/shifts/duplicate-week', () => {
       await duplicate(admin, { overrides: [{ source_shift_id: {}, user_id: 'x', conflict_types: [] }] }).expect(400);
     });
   });
+
+  describe('POST /api/shifts/copy-weeks', () => {
+    const THIRD_WEEK = '2030-03-18';
+    const copyWeeks = (body = {}, user = admin) =>
+      request(app)
+        .post('/api/shifts/copy-weeks')
+        .set('Authorization', getAuthHeader(user._id))
+        .send({ home_id: String(home._id), week_start: WEEK, target_week_starts: [NEXT_WEEK, THIRD_WEEK], ...body });
+
+    test('copies to every listed week, ahead and behind, and re-running changes nothing', async () => {
+      await makeShift({ assigned_staff: [{ user_id: worker._id }] });
+      const target_week_starts = [THIRD_WEEK, '2030-02-25', NEXT_WEEK];
+
+      const res = await copyWeeks({ target_week_starts }).expect(200);
+
+      expect(res.body.weeks.map((w) => [w.target_week_start, w.assignments_copied])).toEqual([
+        ['2030-02-25', 1], [NEXT_WEEK, 1], [THIRD_WEEK, 1],
+      ]);
+      expect(await Shift.countDocuments({ 'assigned_staff.user_id': worker._id })).toBe(4);
+      const again = await copyWeeks({ target_week_starts }).expect(200);
+      expect(again.body.weeks.every((w) => w.shifts_created === 0 && w.assignments_copied === 0)).toBe(true);
+    });
+
+    test('preview finds clashes between target weeks, saves nothing and matches the copy', async () => {
+      // Monday early + Sunday late: Sunday's copy ends 5h before the next copied Monday starts.
+      await makeShift({ start_time: '03:00', end_time: '09:00', assigned_staff: [{ user_id: worker._id }] });
+      await makeShift({ date: '2030-03-10', start_time: '16:00', end_time: '22:00', assigned_staff: [{ user_id: worker._id }] });
+
+      const preview = await copyWeeks({ preview: true }).expect(200);
+      expect(await nextWeekShifts()).toHaveLength(0);
+      const real = await copyWeeks().expect(200);
+
+      expect(preview.body.weeks[1].skipped).toEqual([expect.objectContaining({
+        target_week_start: THIRD_WEEK, conflict_types: ['insufficient_rest'], overridable: true,
+      })]);
+      expect(real.body.weeks.map((w) => ({ ...w, preview: true }))).toEqual(preview.body.weeks);
+    });
+
+    test('an override applies only to the week it names', async () => {
+      const source = await makeShift({ assigned_staff: [{ user_id: worker._id }] });
+      await TimeOffRequest.create({ user_id: worker._id, start_date: NEXT_WEEK, end_date: THIRD_WEEK, status: 'approved', request_type: 'annual_leave', reason: 'Holiday' });
+      const override = { source_shift_id: String(source._id), user_id: String(worker._id), conflict_types: ['time_off'] };
+
+      const res = await copyWeeks({ overrides: [{ ...override, target_week_start: THIRD_WEEK }] }).expect(200);
+
+      expect(res.body.weeks.map((w) => w.assignments_overridden)).toEqual([0, 1]);
+      expect(res.body.weeks[0].skipped).toHaveLength(1);
+      await copyWeeks({ overrides: [override] }).expect(400);
+    });
+
+    test('rejects bad target lists and copies nothing if any week is out of range', async () => {
+      await makeShift({ assigned_staff: [{ user_id: worker._id }] });
+      for (const target_week_starts of [undefined, [], NEXT_WEEK, [NEXT_WEEK, NEXT_WEEK], [NEXT_WEEK, WEEK], [NEXT_WEEK, '2030-04-15'], [null]]) {
+        await copyWeeks({ target_week_starts }).expect(400);
+      }
+      expect(await nextWeekShifts()).toHaveLength(0);
+      await copyWeeks({}, worker).expect(403);
+    });
+  });
 });
