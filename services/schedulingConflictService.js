@@ -9,6 +9,7 @@ const Home = require('../models/Home');
 const {
   isOneToOne,
   shiftWindow,
+  windowsOverlap,
   findOverlappingAssignedShifts,
   extraRosteredHours,
 } = require('../utils/oneToOne');
@@ -137,6 +138,8 @@ class SchedulingConflictService {
    * @param {string} [options.homeId] - home of the shift being assigned (its break policy applies to weekly hours)
    * @param {string[]} [options.excludeShiftIds] - further shifts to treat as not the user's (e.g. the
    *   shift they give up in a swap)
+   * @param {Array} [options.plannedShifts] - shifts the user is about to be given but that are not saved
+   *   yet (a copy preview); treated as already theirs
    * @param {boolean} [options.override] - When true, suppress overridable conflicts (only overlap can still block)
    * @returns {Promise<Object>} Conflict information
    */
@@ -147,6 +150,7 @@ class SchedulingConflictService {
     // says they are giving up.
     const excludedIds = [options.shiftId, ...(options.excludeShiftIds || [])].filter(Boolean).map(String);
     const excludeFilter = excludedIds.length ? { _id: { $nin: excludedIds } } : {};
+    const planned = (options.plannedShifts || []).filter((s) => !excludedIds.includes(String(s._id)));
     try {
       // Same-time double-booking is a hard block for everyone and takes precedence over
       // everything else, so it is evaluated first and returned regardless of `override`.
@@ -165,9 +169,12 @@ class SchedulingConflictService {
       };
       const candidateWindow = shiftWindow(candidate);
       const overlappingShifts = candidateWindow
-        ? (await findOverlappingAssignedShifts(userId, shiftDate, candidateWindow, {
-            excludeShiftIds: excludedIds,
-          })).filter((s) => isOneToOne(s) === candidateIsOneToOne)
+        ? [
+            ...(await findOverlappingAssignedShifts(userId, shiftDate, candidateWindow, {
+              excludeShiftIds: excludedIds,
+            })),
+            ...planned.filter((s) => windowsOverlap(shiftWindow(s), candidateWindow)),
+          ].filter((s) => isOneToOne(s) === candidateIsOneToOne)
         : [];
 
       if (overlappingShifts.length > 0) {
@@ -217,7 +224,7 @@ class SchedulingConflictService {
         'assigned_staff.user_id': userId,
         ...excludeFilter
       });
-      const dayWithCandidate = [...dailyShifts, candidate];
+      const dayWithCandidate = [...dailyShifts, ...planned.filter((s) => s.date === shiftDate), candidate];
       const durationOf = (s) => this._shiftDurationHours(s.start_time, s.end_time);
       const totalHours = dayWithCandidate.reduce(
         (total, s) => total + contributionHours(s, dayWithCandidate, durationOf),
@@ -238,14 +245,15 @@ class SchedulingConflictService {
       // Less than the required rest between this shift and an adjacent-day shift. The
       // requirement depends on the pair (shorter between two outreach shifts), so the
       // reported gap is the one that falls furthest short.
+      const restDates = this._restWindowDates(shiftDate);
       const nearbyShifts = await Shift.find({
-        date: { $in: this._restWindowDates(shiftDate) },
+        date: { $in: restDates },
         'assigned_staff.user_id': userId,
         ...excludeFilter
       }).select('date start_time end_time home_id');
       let minRest = Infinity;
       let minRestHours = solverSettings.min_rest_hours;
-      for (const s of nearbyShifts) {
+      for (const s of [...nearbyShifts, ...planned.filter((p) => restDates.includes(p.date))]) {
         const rest = restHoursBetween(s, candidate);
         // Ignore overlaps (rest <= 0): those are handled by the overlap check above.
         if (rest === null || rest <= 0) continue;
@@ -280,7 +288,8 @@ class SchedulingConflictService {
           ...excludeFilter
         }).select('start_time end_time date shift_type home_id');
 
-        const weekWithCandidate = [...weekShifts, candidate];
+        const plannedThisWeek = planned.filter((s) => s.date >= week.start && s.date <= week.end);
+        const weekWithCandidate = [...weekShifts, ...plannedThisWeek, candidate];
         const homeIds = [...new Set(weekWithCandidate.map((s) => String(s.home_id)).filter((id) => id && id !== 'undefined'))];
         const homes = homeIds.length ? await Home.find({ _id: { $in: homeIds } }).select('break_policy').lean() : [];
         const breakPolicyByHome = new Map(homes.map((h) => [String(h._id), h.break_policy]));

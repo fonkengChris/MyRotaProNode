@@ -9,6 +9,7 @@ const request = require('supertest');
 const app = require('../../../server');
 const Message = require('../../../models/Message');
 const Shift = require('../../../models/Shift');
+const TimeOffRequest = require('../../../models/TimeOffRequest');
 const User = require('../../../models/User');
 const { flushShiftChangeNotifications } = require('../../../services/shiftChangeNotifications');
 const {
@@ -182,5 +183,157 @@ describe('POST /api/shifts/duplicate-week', () => {
 
   test('is refused for support workers', async () => {
     await duplicate(worker).expect(403);
+  });
+
+  describe('choosing the target week', () => {
+    test.each([['ahead', '2030-04-08'], ['behind', '2030-01-28'], ['one week behind', '2030-02-25']])(
+      'copies to a week %s', async (_label, target) => {
+        await makeShift({ date: '2030-03-06', assigned_staff: [{ user_id: worker._id }] });
+
+        const res = await duplicate(admin, { target_week_start: target }).expect(200);
+
+        expect(res.body).toMatchObject({ source_week_start: WEEK, target_week_start: target, shifts_created: 1, assignments_copied: 1, skipped: [] });
+        const wednesday = new Date(`${target}T00:00:00Z`);
+        wednesday.setUTCDate(wednesday.getUTCDate() + 2);
+        expect(await Shift.countDocuments({ date: wednesday.toISOString().slice(0, 10), 'assigned_staff.user_id': worker._id })).toBe(1);
+      }
+    );
+
+    test.each([['six weeks ahead', '2030-04-15'], ['six weeks behind', '2030-01-21'], ['itself', WEEK], ['a non-Monday', '2030-03-12'], ['a non-string', { $gte: '' }], ['null', null]])(
+      'rejects %s', async (_label, target) => {
+        await duplicate(admin, { target_week_start: target }).expect(400);
+      }
+    );
+
+    test('copies from a past week, and flags shifts copied into one', async () => {
+      const iso = (d) => d.toISOString().slice(0, 10);
+      const thisMonday = new Date();
+      thisMonday.setUTCDate(thisMonday.getUTCDate() - ((thisMonday.getUTCDay() + 6) % 7));
+      const weeks = (n) => iso(new Date(thisMonday.getTime() + n * 7 * 86400000));
+      await makeShift({ date: weeks(-2), assigned_staff: [{ user_id: worker._id }] });
+
+      const ahead = await duplicate(admin, { week_start: weeks(-2), target_week_start: weeks(2) }).expect(200);
+      expect(ahead.body).toMatchObject({ shifts_created: 1, skipped: [] });
+      const back = await duplicate(admin, { week_start: weeks(2), target_week_start: weeks(-1) }).expect(200);
+      expect(back.body.shifts_created).toBe(0);
+      expect(back.body.skipped[0]).toMatchObject({ reason: 'This shift has already started', overridable: false });
+    });
+  });
+
+  test('copies shifts with no staff only when asked, and staffed shifts get matching shifts first', async () => {
+    await makeShift();
+    await makeShift({ assigned_staff: [{ user_id: worker._id }] });
+    await makeShift({ date: NEXT_WEEK });
+
+    const res = await duplicate(admin, { include_unassigned: true }).expect(200);
+
+    expect(res.body).toMatchObject({ source_shifts: 2, target_existing_shifts: 1, shifts_created: 1, shifts_updated: 1, assignments_copied: 1 });
+    expect(await nextWeekShifts()).toHaveLength(2);
+    const again = await duplicate(admin, { include_unassigned: true }).expect(200);
+    expect(again.body).toMatchObject({ shifts_created: 0, shifts_updated: 0 });
+  });
+
+  describe('preview', () => {
+    test('saves nothing, tells nobody and matches the real copy, cap reached by copied shifts included', async () => {
+      const fulltime = await createTestUser({ email: email('fulltime'), role: 'support_worker', type: 'fulltime', homes: [{ home_id: home._id }] });
+      for (const day of ['04', '05', '06', '07', '08']) {
+        await makeShift({ date: `2030-03-${day}`, assigned_staff: [{ user_id: fulltime._id }] });
+      }
+
+      const preview = await duplicate(admin, { preview: true }).expect(200);
+      await flushShiftChangeNotifications();
+      expect(await nextWeekShifts()).toHaveLength(0);
+      expect(await Message.countDocuments({ to_user_id: fulltime._id })).toBe(0);
+      expect(preview.body.skipped).toEqual([expect.objectContaining({
+        user_id: String(fulltime._id), overridable: true, conflict_types: ['fulltime_weekly_cap_exceeded'],
+      })]);
+
+      const real = await duplicate().expect(200);
+      expect({ ...real.body, preview: true }).toEqual(preview.body);
+    });
+
+    test('finds overlaps and short rest between copied shifts', async () => {
+      await makeShift({ assigned_staff: [{ user_id: worker._id }] });
+      await makeShift({ start_time: '10:00', end_time: '14:00', assigned_staff: [{ user_id: worker._id }] });
+      await makeShift({ start_time: '22:00', end_time: '23:30', assigned_staff: [{ user_id: worker._id }] });
+
+      const preview = await duplicate(admin, { preview: true }).expect(200);
+
+      expect(preview.body.skipped.map((s) => [s.conflict_types, s.overridable])).toEqual([
+        [['overlapping_shift'], false],
+        [['insufficient_rest'], true],
+      ]);
+      const real = await duplicate().expect(200);
+      expect({ ...real.body, preview: true }).toEqual(preview.body);
+    });
+  });
+
+  describe('overrides', () => {
+    const onLeave = () => TimeOffRequest.create({
+      user_id: worker._id, start_date: NEXT_WEEK, end_date: NEXT_WEEK, status: 'approved', request_type: 'annual_leave', reason: 'Holiday',
+    });
+    const overrideFor = (shift, conflict_types = ['time_off']) =>
+      [{ source_shift_id: String(shift._id), user_id: String(worker._id), conflict_types }];
+
+    test('an admin can copy someone despite the rules they approved', async () => {
+      const source = await makeShift({ assigned_staff: [{ user_id: worker._id }] });
+      await onLeave();
+
+      const blocked = await duplicate(admin, { preview: true }).expect(200);
+      expect(blocked.body.skipped[0]).toMatchObject({ conflict_types: ['time_off'], overridable: true, source_shift_id: String(source._id) });
+      const res = await duplicate(admin, { overrides: overrideFor(source) }).expect(200);
+
+      expect(res.body).toMatchObject({ assignments_copied: 1, assignments_overridden: 1, skipped: [] });
+    });
+
+    test('a rule that was not approved still blocks', async () => {
+      const source = await makeShift({ assigned_staff: [{ user_id: worker._id }] });
+      await onLeave();
+
+      const res = await duplicate(admin, { overrides: overrideFor(source, ['insufficient_rest']) }).expect(200);
+
+      expect(res.body).toMatchObject({ assignments_copied: 0, assignments_overridden: 0 });
+      expect(res.body.skipped).toHaveLength(1);
+    });
+
+    test('double-booking is never overridden', async () => {
+      const source = await makeShift({ assigned_staff: [{ user_id: worker._id }] });
+      await makeShift({ date: NEXT_WEEK, start_time: '10:00', end_time: '14:00', assigned_staff: [{ user_id: worker._id }] });
+
+      const res = await duplicate(admin, { overrides: overrideFor(source, ['overlapping_shift']) }).expect(200);
+
+      expect(res.body.assignments_copied).toBe(0);
+      expect(res.body.skipped[0].overridable).toBe(false);
+    });
+
+    test('records an approved weekly cap breach', async () => {
+      const fulltime = await createTestUser({ email: email('fulltime'), role: 'support_worker', type: 'fulltime', homes: [{ home_id: home._id }] });
+      for (const day of ['04', '05', '06', '07', '08']) {
+        await makeShift({ date: `2030-03-${day}`, assigned_staff: [{ user_id: fulltime._id }] });
+      }
+      const { body: { skipped } } = await duplicate(admin, { preview: true }).expect(200);
+      const overrides = skipped.map(({ source_shift_id, user_id, conflict_types }) => ({ source_shift_id, user_id, conflict_types }));
+
+      const res = await duplicate(admin, { overrides }).expect(200);
+
+      expect(res.body).toMatchObject({ assignments_copied: 5, skipped: [] });
+      expect(await Shift.countDocuments({ date: { $gte: NEXT_WEEK }, 'assigned_staff.hours_cap_exception_status': 'confirmed' })).toBe(1);
+    });
+
+    test('non-admins cannot override', async () => {
+      const senior = await createTestUser({ email: email('senior'), role: 'senior_staff', homes: [{ home_id: home._id }] });
+      const source = await makeShift({ assigned_staff: [{ user_id: worker._id }] });
+      await onLeave();
+
+      const res = await duplicate(senior, { overrides: overrideFor(source) }).expect(200);
+
+      expect(res.body.assignments_copied).toBe(0);
+      expect(res.body.skipped[0].overridable).toBe(false);
+    });
+
+    test('malformed overrides are rejected', async () => {
+      await duplicate(admin, { overrides: 'all' }).expect(400);
+      await duplicate(admin, { overrides: [{ source_shift_id: {}, user_id: 'x', conflict_types: [] }] }).expect(400);
+    });
   });
 });
