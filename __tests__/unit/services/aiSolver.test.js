@@ -112,7 +112,7 @@ describe('AISolver same shift in a row', () => {
   test('greedy rotates the same night off one person, but still fills it as a last resort', () => {
     const solver = makeSolver({ max_same_shift_in_a_row: 2, consecutive_days_enabled: false });
     const week = nights('2026-10-05', '2026-10-06', '2026-10-07', '2026-10-08');
-    const member = (id) => ({ _id: id, name: id, type: 'fulltime', role: 'support_worker', homes: [{ home_id: 'home1', is_default: true }] });
+    const member = (id) => ({ _id: id, name: id, type: 'fulltime', role: 'support_worker', skills: ['long_shift'], homes: [{ home_id: 'home1', is_default: true }] });
     const constraints = (scores) => Object.fromEntries(
       Object.entries(scores).map(([id, sc]) => [id, Object.fromEntries(week.map((s) => [s._id, sc]))])
     );
@@ -129,7 +129,7 @@ describe('AISolver same shift in a row', () => {
 
 describe('AISolver greedy assignment', () => {
   const staffMember = (id, type = 'fulltime') => ({
-    _id: id, name: id, type, role: 'support_worker', homes: [{ home_id: 'home1', is_default: true }]
+    _id: id, name: id, type, role: 'support_worker', skills: ['long_shift'], homes: [{ home_id: 'home1', is_default: true }]
   });
 
   test('does not give one person two overlapping shifts in the same pass', () => {
@@ -143,6 +143,20 @@ describe('AISolver greedy assignment', () => {
     });
     const assigned = rows.flatMap((r) => r.assignments);
     expect(assigned).toHaveLength(1);
+  });
+
+  test('only staff with the Long Shift skill get shifts over 8 hours', () => {
+    const solver = makeSolver();
+    const long = shift('2026-10-05', '08:00', '20:00');
+    const short = shift('2026-10-06', '08:00', '16:00');
+    const unqualified = { ...staffMember('u1'), skills: [] };
+    const constraints = { u1: { [long._id]: 100, [short._id]: 100 } };
+    const rows = solver.greedyMultiHomeAssignment([long, short], [unqualified], constraints, ['home1'], {
+      overlapContextShifts: [long, short], segmentShiftsForHours: [long, short]
+    });
+    const assignedTo = (s) => rows.find((r) => r.shift._id === s._id).assignments.map((a) => a.user_id);
+    expect(assignedTo(long)).toEqual([]);
+    expect(assignedTo(short)).toEqual(['u1']);
   });
 
   test('full-time limit is 48 paid hours after breaks, including existing 1-to-1 hours', () => {

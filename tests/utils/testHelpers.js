@@ -16,7 +16,10 @@ exports.createTestUser = async (userData = {}) => {
     phone: '+1234567890',
     password: 'TestPassword123',
     role: 'support_worker',
-    type: 'fulltime'
+    type: 'fulltime',
+    // Qualified for long (12h) shifts so fixtures aren't caught by the long-shift rule;
+    // pass `skills` to test without it.
+    skills: ['long_shift']
   };
 
   const user = new User({ ...defaultData, ...userData });

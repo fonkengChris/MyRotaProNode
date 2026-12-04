@@ -77,6 +77,7 @@ function isWeekendYmd(ymd) {
 
 const { isOneToOne, extraRosteredHours } = require('../utils/oneToOne');
 const { availabilityConflict } = require('../utils/availability');
+const { isLongShift, hasLongShiftSkill } = require('../utils/longShift');
 const { queueShiftChanges } = require('./shiftChangeNotifications');
 
 class AISolver {
@@ -915,6 +916,7 @@ class AISolver {
     });
     
     // Categorize staff by employment type
+    const staffById = new Map(staff.map((s) => [s._id.toString(), s]));
     const fulltimeStaff = staff.filter(s => s.type === 'fulltime');
     const parttimeStaff = staff.filter(s => s.type === 'parttime');
     const bankStaff = staff.filter(s => s.type === 'bank');
@@ -950,6 +952,7 @@ class AISolver {
       const shiftHomeId = shift.home_id.toString();
       const shiftYmd = shiftDateYmd(shift);
       const shiftIsWeekend = isWeekendYmd(shiftYmd);
+      const shiftIsLong = isLongShift(shift);
       
       // Determine which employment types to prioritize for this shift
       let prioritizedTypes = [];
@@ -986,6 +989,8 @@ class AISolver {
           isDefaultHome: s.homes.some(home => home.home_id.toString() === shiftHomeId && home.is_default)
         }))
         .filter(s => s.score > 0) // Only consider available staff
+        // Shifts over 8 working hours only go to staff with the Long Shift skill.
+        .filter(s => !shiftIsLong || hasLongShiftSkill(staffById.get(s.staffId.toString())))
         .filter(s => {
           // Hard weekly hours limit for the employment type
           const rule = hourRules[s.type] || hourRules.bank;

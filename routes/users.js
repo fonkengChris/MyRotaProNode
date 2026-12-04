@@ -13,6 +13,7 @@ const privateFields = (req) => (req.user.role === 'admin' ? '+hourly_rate +key_w
 // Fields each kind of edit may set. Allowlists, so `$` operators and system fields in a
 // request body never reach the database. Home changes by key workers go through the
 // add-home/remove-home endpoints, which check scope.
+const { LONG_SHIFT_SKILL } = require('../utils/longShift');
 const PROFILE_FIELDS = ['name', 'email', 'phone', 'skills', 'preferred_shift_types'];
 const STAFF_FIELDS = [...PROFILE_FIELDS, 'role', 'type', 'is_active', 'min_hours_per_week', 'max_hours_per_week', 'annual_leave_entitlement_days'];
 const ADMIN_FIELDS = [...STAFF_FIELDS, 'homes', 'default_home_id', 'hourly_rate'];
@@ -203,6 +204,11 @@ router.put('/:id', async (req, res) => {
       updateData = pickFields(req.body, ADMIN_FIELDS);
     } else if (isSelf) {
       updateData = pickFields(req.body, PROFILE_FIELDS);
+      // Long Shift is a qualification granted by managers, not self-declared: keep it as it is.
+      if (Array.isArray(updateData.skills)) {
+        const others = updateData.skills.filter((s) => s !== LONG_SHIFT_SKILL);
+        updateData.skills = (target.skills || []).includes(LONG_SHIFT_SKILL) ? [...others, LONG_SHIFT_SKILL] : others;
+      }
     } else {
       const targetError = keyWorkerTargetError(req.user, target);
       if (targetError) {

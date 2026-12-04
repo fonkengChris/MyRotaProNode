@@ -156,7 +156,7 @@ const userSchema = new mongoose.Schema({
   },
   skills: [{
     type: String,
-    enum: ['medication', 'personal_care', 'domestic_support', 'social_support', 'specialist_care']
+    enum: ['medication', 'personal_care', 'domestic_support', 'social_support', 'specialist_care', 'long_shift']
   }],
   preferred_shift_types: [{
     type: String,

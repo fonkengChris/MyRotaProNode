@@ -13,6 +13,7 @@ const {
   findOverlappingAssignedShifts,
   extraRosteredHours,
 } = require('../utils/oneToOne');
+const { isLongShift, hasLongShiftSkill, workingHours, LONG_SHIFT_MAX_HOURS, LONG_SHIFT_SKILL } = require('../utils/longShift');
 
 // Default minimum rest gap (hours) between two of a staff member's shifts. The live value is
 // SolverSettings.min_rest_hours (admin-editable). Below it an admin may override, and a support
@@ -28,6 +29,7 @@ const OVERRIDABLE_CONFLICT_TYPES = new Set([
   'max_hours_exceeded',
   'fulltime_weekly_cap_exceeded',
   'insufficient_rest',
+  'long_shift_not_qualified',
 ]);
 
 class SchedulingConflictService {
@@ -272,10 +274,22 @@ class SchedulingConflictService {
         });
       }
 
+      const staff = await User.findById(userId).select('type skills').lean();
+
+      // Long shifts (over LONG_SHIFT_MAX_HOURS working hours) need the long_shift skill.
+      if (staff && isLongShift(candidate) && !hasLongShiftSkill(staff)) {
+        const hours = workingHours(candidate);
+        overridableConflicts.push({
+          conflictType: 'long_shift_not_qualified',
+          conflicts: [],
+          message: `This is a ${Math.round(hours * 10) / 10}h shift and the staff member doesn't have the Long Shift skill (limited to ${LONG_SHIFT_MAX_HOURS}h shifts)`,
+          details: { shift_hours: Math.round(hours * 10) / 10, max_hours: LONG_SHIFT_MAX_HOURS, skill: LONG_SHIFT_SKILL }
+        });
+      }
+
       // Full-time staff weekly cap (default 48 paid hours after breaks). Reported for every
       // requester: approvers (default admin only) confirm it as an override, and staff
       // self-selecting are held pending approval (see routes/shifts.js).
-      const staff = await User.findById(userId).select('type').lean();
       if (staff && staff.type === 'fulltime') {
         const policy = {
           capHours: solverSettings.manual_assign_cap.fulltime_hours,
