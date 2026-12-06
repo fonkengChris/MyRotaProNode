@@ -173,4 +173,62 @@ describe('attendanceScheduler.runAttendanceCheck', () => {
       expect(await Message.find({ to_user_id: admin._id })).toHaveLength(0);
     });
   });
+  describe('upcoming-shift reminder (3h before start)', () => {
+    // A future shift is a "late" shift with negative minutesAgo.
+    const upcoming = (minutesAhead, extra) => makeLateShift({ home, worker, minutesAgo: -minutesAhead, extra });
+
+    test('no reminder more than 3 hours before start', async () => {
+      await upcoming(185);
+      await runAttendanceCheck();
+      expect(await Message.find({ to_user_id: worker._id })).toHaveLength(0);
+    });
+
+    test('reminds the staff member once with time and address', async () => {
+      const shift = await upcoming(179);
+
+      await runAttendanceCheck();
+      await runAttendanceCheck();
+
+      const msgs = await Message.find({ to_user_id: worker._id });
+      expect(msgs).toHaveLength(1);
+      expect(msgs[0].body).toContain(`${shift.start_time}–${shift.end_time}`);
+      expect(msgs[0].body).toContain('Test Home');
+      expect(msgs[0].body).toContain('123 Test Street, Test City, TE1 5ST');
+      expect(await Message.find({ to_user_id: manager._id })).toHaveLength(0);
+
+      const updated = await Shift.findById(shift._id);
+      expect(updated.assigned_staff[0].pre_shift_reminder_sent_at).toBeTruthy();
+    });
+
+    test('still reminds someone assigned inside the 3-hour window', async () => {
+      await upcoming(60);
+      await runAttendanceCheck();
+      expect(await Message.find({ to_user_id: worker._id })).toHaveLength(1);
+    });
+
+    test('skips draft, declined and awaiting-approval assignments', async () => {
+      await upcoming(120, { assigned_staff: [{ user_id: worker._id, is_draft: true }] });
+      await upcoming(120, { assigned_staff: [{ user_id: worker._id, status: 'declined' }] });
+      await upcoming(120, { assigned_staff: [{ user_id: worker._id, hours_cap_exception_status: 'pending' }] });
+
+      await runAttendanceCheck();
+      expect(await Message.find({ to_user_id: worker._id })).toHaveLength(0);
+    });
+
+    test('moving the start time re-arms the reminder', async () => {
+      const shift = await upcoming(120);
+      await runAttendanceCheck();
+
+      const moved = moment.tz(APP_TIMEZONE).add(150, 'minutes');
+      const doc = await Shift.findById(shift._id);
+      doc.date = moved.format('YYYY-MM-DD');
+      doc.start_time = moved.format('HH:mm');
+      doc.end_time = moved.clone().add(8, 'hours').format('HH:mm');
+      await doc.save();
+      expect((await Shift.findById(shift._id)).assigned_staff[0].pre_shift_reminder_sent_at).toBeNull();
+
+      await runAttendanceCheck();
+      expect(await Message.find({ to_user_id: worker._id })).toHaveLength(2);
+    });
+  });
 });

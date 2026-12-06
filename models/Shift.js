@@ -124,6 +124,12 @@ const shiftSchema = new mongoose.Schema({
       default: 'not_started'
     },
     // Idempotency stamps for the attendance scheduler (see services/attendanceScheduler.js)
+    // Upcoming-shift reminder (PRE_SHIFT_REMINDER_MINUTES before start). Cleared when the
+    // shift's date/start time/home changes so the staff member is reminded of the new details.
+    pre_shift_reminder_sent_at: {
+      type: Date,
+      default: null
+    },
     clock_in_reminder_sent_at: {
       type: Date,
       default: null
@@ -350,6 +356,11 @@ shiftSchema.post('init', function() {
 });
 
 shiftSchema.pre('save', function(next) {
+  if (!this.isNew && ['date', 'start_time', 'home_id'].some(p => this.isModified(p))) {
+    for (const assignment of this.assigned_staff) {
+      if (assignment.pre_shift_reminder_sent_at) assignment.pre_shift_reminder_sent_at = null;
+    }
+  }
   this.$locals.affectsTimetable = this.isNew || this.directModifiedPaths().some(p => SNAPSHOT_PATH.test(p));
   next();
 });

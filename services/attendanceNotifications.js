@@ -8,10 +8,12 @@
  *   - staff reminder  -> from a manager of the home, to the late staff member.
  *   - escalation      -> from the late staff member, to each manager/admin.
  */
+const moment = require('moment-timezone');
 const User = require('../models/User');
 const Message = require('../models/Message');
 const ServiceUser = require('../models/ServiceUser');
 const { sendPushToUser } = require('./pushService');
+const { APP_TIMEZONE } = require('../utils/shiftTime');
 
 function homeLabel(shift) {
   const h = shift.home_id;
@@ -96,6 +98,55 @@ async function notifyManagement(shift, staffUser) {
   }
 }
 
+// "12 High Street, Leeds, LS1 2AB" from a populated home's location, or null.
+function homeAddress(shift) {
+  const loc = shift.home_id && typeof shift.home_id === 'object' ? shift.home_id.location : null;
+  if (!loc) return null;
+  const parts = [loc.address, loc.city, loc.postcode].map((p) => (p || '').trim()).filter(Boolean);
+  return parts.length ? parts.join(', ') : null;
+}
+
+/**
+ * Upcoming-shift reminder to an assigned staff member, sent a few hours before start.
+ * @param {object} shift - Shift doc with home_id populated (name, location) and, for
+ *   1-to-1s, service_user_id populated (name).
+ * @param {object} staffUser - populated user for the assignment.
+ * @param {Date} start - the shift's start instant.
+ */
+async function notifyUpcomingShift(shift, staffUser, start) {
+  if (!staffUser) return;
+
+  const label = homeLabel(shift);
+  const address = homeAddress(shift);
+  const day = moment.tz(start, APP_TIMEZONE).format('dddd D MMMM');
+  const serviceUser = shift.shift_type === 'one_to_one' && shift.service_user_id && shift.service_user_id.name
+    ? ` (1-to-1 with ${shift.service_user_id.name})`
+    : '';
+
+  const lines = [
+    `Reminder: you have an upcoming shift${serviceUser}.`,
+    `Date: ${day}`,
+    `Time: ${shift.start_time}–${shift.end_time}`,
+    `Location: ${label}`,
+  ];
+  if (address) lines.push(`Address: ${address}`);
+  const body = lines.join('\n');
+
+  const homeId = shift.home_id && shift.home_id._id ? shift.home_id._id : shift.home_id;
+  const managers = await getManagementRecipients(homeId);
+  const sender = managers.find((m) => m.role === 'key_worker' && m._id.toString() !== staffUser._id.toString())
+    || managers.find((m) => m._id.toString() !== staffUser._id.toString());
+
+  await safeSendMessage(sender && sender._id, staffUser._id, body);
+
+  await sendPushToUser(staffUser._id, {
+    title: `Upcoming shift ${shift.start_time}–${shift.end_time} at ${label}`,
+    body: address ? `${day}. ${address}` : day,
+    url: '/my-schedule',
+    tag: `pre-shift-${shift._id}`,
+  });
+}
+
 async function getAdminRecipients() {
   return User.find({ is_active: true, role: 'admin' }).select('name email role');
 }
@@ -156,6 +207,7 @@ async function notifyAdminsHoursCapRequested(shift, staffUser, projectedHours, c
 module.exports = {
   safeSendMessage,
   notifyAdminsHoursCapRequested,
+  notifyUpcomingShift,
   notifyLateStaff,
   notifyManagement,
   notifyAdminsClockOutOverdue,
