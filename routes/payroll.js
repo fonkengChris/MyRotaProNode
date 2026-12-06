@@ -7,6 +7,7 @@ const User = require('../models/User');
 const SolverSettings = require('../models/SolverSettings');
 const TimeOffRequest = require('../models/TimeOffRequest');
 const OvertimeRequest = require('../models/OvertimeRequest');
+const PayrollAdjustment = require('../models/PayrollAdjustment');
 const { requireRole, getUserHomeIds } = require('../middleware/auth');
 const {
   getShiftHourBreakdown,
@@ -144,7 +145,77 @@ function createEmptyPayrollRow({ uid, name, role, hourlyRate }) {
     // Paid hours from 1-to-1 shifts beyond the staff member's background shifts
     // (already included in day_hours; reported separately for visibility).
     one_to_one_hours: 0,
+    // Manual admin corrections (final payroll only). Their hours/nights/days are
+    // already folded into the fields above; adjustment_amount is the flat GBP part.
+    adjustment_amount: 0,
+    adjustments: [],
   };
+}
+
+function serializeAdjustment(adj) {
+  const creator = adj.created_by && typeof adj.created_by === 'object' ? adj.created_by : null;
+  const user = adj.user_id && typeof adj.user_id === 'object' && adj.user_id._id ? adj.user_id : null;
+  return {
+    id: String(adj._id),
+    user_id: user ? String(user._id) : String(adj.user_id),
+    user_name: user ? user.name : undefined,
+    home_id: adj.home_id ? String(adj.home_id._id || adj.home_id) : null,
+    date: adj.date,
+    day_hours: adj.day_hours || 0,
+    night_hours: adj.night_hours || 0,
+    sleep_nights: adj.sleep_nights || 0,
+    leave_days: adj.leave_days || 0,
+    amount: adj.amount || 0,
+    reason: adj.reason,
+    created_by: creator ? String(creator._id) : String(adj.created_by || ''),
+    created_by_name: creator ? creator.name : undefined,
+    created_at: adj.created_at,
+    updated_at: adj.updated_at,
+  };
+}
+
+/**
+ * Is an adjustment visible in a report with this home scope? All-homes reports show
+ * every adjustment; a home report shows those attributed to one of its homes (or,
+ * for an unattributed one, the staff member's default home).
+ */
+function adjustmentInScope(adj, { homeFilterSet, scopedUsers }) {
+  if (!homeFilterSet) return true;
+  if (adj.home_id) return homeFilterSet.has(String(adj.home_id));
+  const uid = String(adj.user_id._id || adj.user_id);
+  const defaultHome = scopedUsers && scopedUsers.get(uid);
+  return !!defaultHome && homeFilterSet.has(defaultHome);
+}
+
+/** Fold admin payroll adjustments dated inside the period into the rows. */
+async function applyPayrollAdjustments({
+  startDate,
+  endDate,
+  homeFilterSet,
+  scopedUsers,
+  sleepNightFlatPay,
+  ensureRow,
+}) {
+  const adjustments = await PayrollAdjustment.find({ date: { $gte: startDate, $lte: endDate } })
+    .populate('user_id', PAYROLL_STAFF_FIELDS)
+    .populate('created_by', 'name')
+    .sort({ date: 1, created_at: 1 });
+
+  for (const adj of adjustments) {
+    const staff = adj.user_id;
+    if (!staff || !staff._id) continue;
+    if (!adjustmentInScope(adj, { homeFilterSet, scopedUsers })) continue;
+
+    const row = ensureRow(staff);
+    row.day_hours += adj.day_hours || 0;
+    row.night_hours += adj.night_hours || 0;
+    row.sleep_night_shifts += adj.sleep_nights || 0;
+    row.sleep_in_pay += (adj.sleep_nights || 0) * sleepNightFlatPay;
+    row.leave_days += adj.leave_days || 0;
+    row.leave_pay += (adj.leave_days || 0) * LEAVE_PAID_HOURS_PER_DAY * row.hourly_rate;
+    row.adjustment_amount += adj.amount || 0;
+    row.adjustments.push(serializeAdjustment(adj));
+  }
 }
 
 /**
@@ -503,11 +574,30 @@ async function buildPayrollRecords({
     row.leave_pay += leaveDays * LEAVE_PAID_HOURS_PER_DAY * row.hourly_rate;
   }
 
+  if (!isDraft) {
+    await applyPayrollAdjustments({
+      startDate,
+      endDate,
+      homeFilterSet,
+      scopedUsers,
+      sleepNightFlatPay,
+      ensureRow,
+    });
+  }
+
   const records = Array.from(byUser.values())
     .map((row) => {
+      // A downward adjustment can never take a figure below zero; a negative flat
+      // amount (e.g. recovering an overpayment) is the only way to reduce gross further.
+      row.day_hours = Math.max(0, row.day_hours);
+      row.night_hours = Math.max(0, row.night_hours);
+      row.sleep_night_shifts = Math.max(0, row.sleep_night_shifts);
+      row.sleep_in_pay = Math.max(0, row.sleep_in_pay);
+      row.leave_days = Math.max(0, row.leave_days);
+      row.leave_pay = Math.max(0, row.leave_pay);
       row.paid_hours = row.day_hours + row.night_hours;
       row.gross_pay =
-        row.paid_hours * row.hourly_rate + row.sleep_in_pay + row.leave_pay;
+        row.paid_hours * row.hourly_rate + row.sleep_in_pay + row.leave_pay + row.adjustment_amount;
 
       return {
         ...row,
@@ -519,6 +609,7 @@ async function buildPayrollRecords({
         sleep_in_pay: Number(row.sleep_in_pay.toFixed(2)),
         leave_days: row.leave_days,
         leave_pay: Number(row.leave_pay.toFixed(2)),
+        adjustment_amount: Number(row.adjustment_amount.toFixed(2)),
         gross_pay: Number(row.gross_pay.toFixed(2)),
       };
     })
@@ -535,6 +626,8 @@ async function buildPayrollRecords({
       acc.total_gross_pay += row.gross_pay || 0;
       acc.total_needs_review += row.needs_review || 0;
       acc.total_one_to_one_hours += row.one_to_one_hours || 0;
+      acc.total_adjustment_amount += row.adjustment_amount || 0;
+      acc.total_adjustments += row.adjustments.length;
       return acc;
     },
     {
@@ -547,6 +640,8 @@ async function buildPayrollRecords({
       total_gross_pay: 0,
       total_needs_review: 0,
       total_one_to_one_hours: 0,
+      total_adjustment_amount: 0,
+      total_adjustments: 0,
     }
   );
 
@@ -562,9 +657,162 @@ async function buildPayrollRecords({
       total_gross_pay: Number(totals.total_gross_pay.toFixed(2)),
       total_needs_review: totals.total_needs_review,
       total_one_to_one_hours: Number(totals.total_one_to_one_hours.toFixed(2)),
+      total_adjustment_amount: Number(totals.total_adjustment_amount.toFixed(2)),
+      total_adjustments: totals.total_adjustments,
     },
   };
 }
+
+// ---------------------------------------------------------------------------
+// Payroll adjustments: admin corrections applied on top of the final payroll.
+// ---------------------------------------------------------------------------
+
+/** Pick and validate the editable adjustment fields from a request body. */
+function adjustmentFieldsFromBody(body, { partial }) {
+  const out = {};
+  for (const field of PayrollAdjustment.FIELDS) {
+    if (body[field] === undefined) continue;
+    const value = body[field] === null || body[field] === '' ? 0 : Number(body[field]);
+    if (!Number.isFinite(value)) {
+      const err = new Error(`${field} must be a number`);
+      err.status = 400;
+      throw err;
+    }
+    out[field] = Math.round(value * 100) / 100;
+  }
+  if (body.date !== undefined) {
+    if (!isValidYmd(body.date)) {
+      const err = new Error('date must be YYYY-MM-DD');
+      err.status = 400;
+      throw err;
+    }
+    out.date = body.date;
+  } else if (!partial) {
+    const err = new Error('date is required');
+    err.status = 400;
+    throw err;
+  }
+  if (body.reason !== undefined) out.reason = typeof body.reason === 'string' ? body.reason : '';
+  return out;
+}
+
+function sendAdjustmentError(res, error, fallback) {
+  if (error.name === 'ValidationError') {
+    const message = Object.values(error.errors).map((e) => e.message).join('; ');
+    return res.status(400).json({ error: message });
+  }
+  if (error.name === 'CastError') return res.status(400).json({ error: 'Invalid id' });
+  const status = error.status || 500;
+  if (status === 500) console.error(fallback, error);
+  return res.status(status).json({ error: status === 500 ? fallback : error.message });
+}
+
+async function loadAdjustment(id) {
+  const adj = await PayrollAdjustment.findById(id)
+    .populate('user_id', 'name')
+    .populate('created_by', 'name');
+  return adj;
+}
+
+// List adjustments dated within a period (optionally for one home / staff member).
+router.get('/adjustments', requireRole(['admin']), async (req, res) => {
+  try {
+    const dateRange = requireDateRange(req, res);
+    if (!dateRange) return;
+    const filter = { date: { $gte: dateRange.startDate, $lte: dateRange.endDate } };
+    if (req.query.user_id) {
+      if (!mongoose.Types.ObjectId.isValid(req.query.user_id)) {
+        return res.status(400).json({ error: 'Invalid user_id' });
+      }
+      filter.user_id = req.query.user_id;
+    }
+    const homeId = normalizeOptionalHomeId(req.query.home_id);
+    if (homeId && !mongoose.Types.ObjectId.isValid(homeId)) {
+      return res.status(400).json({ error: 'Invalid home_id' });
+    }
+
+    const adjustments = await PayrollAdjustment.find(filter)
+      .populate('user_id', 'name')
+      .populate('created_by', 'name')
+      .sort({ date: 1, created_at: 1 });
+
+    let visible = adjustments;
+    if (homeId) {
+      const scopedUsers = await getScopedUsers(homeId);
+      const homeFilterSet = new Set([homeId]);
+      visible = adjustments.filter((a) => a.user_id && adjustmentInScope(a, { homeFilterSet, scopedUsers }));
+    }
+    res.json(visible.map(serializeAdjustment));
+  } catch (error) {
+    sendAdjustmentError(res, error, 'Failed to load payroll adjustments');
+  }
+});
+
+router.post('/adjustments', requireRole(['admin']), async (req, res) => {
+  try {
+    const { user_id: userId } = req.body || {};
+    if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
+      return res.status(400).json({ error: 'A valid user_id is required' });
+    }
+    const staff = await User.findById(userId).select('_id default_home_id homes');
+    if (!staff) return res.status(404).json({ error: 'Staff member not found' });
+
+    let homeId = normalizeOptionalHomeId(req.body.home_id);
+    if (homeId) {
+      if (!mongoose.Types.ObjectId.isValid(homeId)) {
+        return res.status(400).json({ error: 'Invalid home_id' });
+      }
+      if (!(await Home.exists({ _id: homeId }))) {
+        return res.status(404).json({ error: 'Home not found' });
+      }
+    } else {
+      // Made from the all-homes view: attribute it to the staff member's home of record.
+      homeId = resolveDefaultHomeId(staff);
+    }
+
+    const fields = adjustmentFieldsFromBody(req.body, { partial: false });
+    const adj = await PayrollAdjustment.create({
+      ...fields,
+      user_id: staff._id,
+      home_id: homeId || null,
+      created_by: req.user._id,
+    });
+    res.status(201).json(serializeAdjustment(await loadAdjustment(adj._id)));
+  } catch (error) {
+    sendAdjustmentError(res, error, 'Failed to create payroll adjustment');
+  }
+});
+
+router.put('/adjustments/:id', requireRole(['admin']), async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid id' });
+    }
+    const adj = await PayrollAdjustment.findById(req.params.id);
+    if (!adj) return res.status(404).json({ error: 'Adjustment not found' });
+
+    // Staff member and home are fixed once made; delete and re-add to move one.
+    adj.set(adjustmentFieldsFromBody(req.body || {}, { partial: true }));
+    adj.updated_by = req.user._id;
+    await adj.save();
+    res.json(serializeAdjustment(await loadAdjustment(adj._id)));
+  } catch (error) {
+    sendAdjustmentError(res, error, 'Failed to update payroll adjustment');
+  }
+});
+
+router.delete('/adjustments/:id', requireRole(['admin']), async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid id' });
+    }
+    const adj = await PayrollAdjustment.findByIdAndDelete(req.params.id);
+    if (!adj) return res.status(404).json({ error: 'Adjustment not found' });
+    res.json({ message: 'Adjustment deleted' });
+  } catch (error) {
+    sendAdjustmentError(res, error, 'Failed to delete payroll adjustment');
+  }
+});
 
 // JSON payroll report
 router.get('/', requireRole(['admin']), async (req, res) => {

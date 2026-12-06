@@ -40,6 +40,47 @@ function drawRow(doc, startX, y, colWidths, row, isOdd) {
   }
 }
 
+function signed(value, digits = 1) {
+  const n = Number(value || 0);
+  return `${n > 0 ? '+' : ''}${n.toFixed(digits)}`;
+}
+
+/** One-line summary of what an adjustment changed, e.g. "+2.0 day hrs, +GBP 25.00". */
+function describeAdjustment(adj) {
+  const parts = [];
+  if (adj.day_hours) parts.push(`${signed(adj.day_hours)} day hrs`);
+  if (adj.night_hours) parts.push(`${signed(adj.night_hours)} night hrs`);
+  if (adj.sleep_nights) parts.push(`${signed(adj.sleep_nights, 0)} sleep nights`);
+  if (adj.leave_days) parts.push(`${signed(adj.leave_days)} leave days`);
+  if (adj.amount) parts.push(`${Number(adj.amount) > 0 ? '+' : '-'}${formatMoney(Math.abs(adj.amount))}`);
+  return parts.join(', ');
+}
+
+/** Audit list of manual adjustments (rows marked † in the table). */
+function drawAdjustments(doc, records, margin, pageW, pageH) {
+  const items = [];
+  for (const record of records) {
+    for (const adj of record.adjustments || []) items.push({ name: record.name, adj });
+  }
+  if (!items.length) return;
+
+  const width = pageW - margin * 2;
+  let y = doc.y + 16;
+  if (y + 40 > pageH - margin) {
+    doc.addPage();
+    y = margin;
+  }
+  doc.font('Helvetica-Bold').fontSize(11).fillColor('#111111').text('† Manual adjustments', margin, y);
+  doc.font('Helvetica').fontSize(9).fillColor('#374151');
+  for (const { name, adj } of items) {
+    const line =
+      `${adj.date}  ${name || 'Unknown'}: ${describeAdjustment(adj)} — ${adj.reason || ''}` +
+      (adj.created_by_name ? ` (by ${adj.created_by_name})` : '');
+    if (doc.y + 14 > pageH - margin) doc.addPage();
+    doc.text(line, margin, doc.y + 3, { width });
+  }
+}
+
 function createPayrollPdf({
   records,
   startDate,
@@ -59,9 +100,9 @@ function createPayrollPdf({
   const pageH = doc.page.height;
   const margin = 36;
   const tableStartX = margin;
-  const colWidths = [120, 72, 62, 58, 58, 58, 62, 72, 72, 62];
+  const colWidths = [120, 72, 58, 54, 54, 50, 56, 68, 68, 62, 66];
   // "1:1 Hrs" is the part of Day Hrs that came from 1-to-1 shifts outside background time.
-  const headers = ['Name', 'Role', 'Rate/hr', 'Day Hrs', 'Night Hrs', '1:1 Hrs', 'Sleep Nights', 'Sleep-in Pay', 'Leave Pay', 'Gross'];
+  const headers = ['Name', 'Role', 'Rate/hr', 'Day Hrs', 'Night Hrs', '1:1 Hrs', 'Sleep Nights', 'Sleep-in Pay', 'Leave Pay', 'Adjust.', 'Gross'];
 
   const title = isDraft
     ? 'Payroll Report — DRAFT (estimated from rostered hours)'
@@ -111,6 +152,7 @@ function createPayrollPdf({
   let totalSleepInPay = 0;
   let totalLeavePay = 0;
   let totalGross = 0;
+  let totalAdjust = 0;
 
   records.forEach((record, idx) => {
     if (y + 22 > pageH - margin) {
@@ -127,9 +169,11 @@ function createPayrollPdf({
     totalSleepInPay += Number(record.sleep_in_pay || 0);
     totalLeavePay += Number(record.leave_pay || 0);
     totalGross += Number(record.gross_pay || 0);
+    totalAdjust += Number(record.adjustment_amount || 0);
+    const adjusted = Array.isArray(record.adjustments) && record.adjustments.length > 0;
 
     drawRow(doc, tableStartX, y, colWidths, [
-      record.name || 'Unknown',
+      `${record.name || 'Unknown'}${adjusted ? ' †' : ''}`,
       record.role || '-',
       formatMoney(record.hourly_rate || 0),
       Number(record.day_hours || 0).toFixed(1),
@@ -138,6 +182,7 @@ function createPayrollPdf({
       String(Number(record.sleep_night_shifts || 0)),
       formatMoney(record.sleep_in_pay || 0),
       formatMoney(record.leave_pay || 0),
+      formatMoney(record.adjustment_amount || 0),
       formatMoney(record.gross_pay || 0),
     ], idx % 2 === 0);
     y += 22;
@@ -160,7 +205,10 @@ function createPayrollPdf({
   doc.text(`Total sleep nights: ${totalSleepNights}`, margin, doc.y + 2);
   doc.text(`Total sleep-in pay: ${formatMoney(totalSleepInPay)}`, margin, doc.y + 2);
   doc.text(`Total leave pay: ${formatMoney(totalLeavePay)}`, margin, doc.y + 2);
+  doc.text(`Total adjustment amounts: ${formatMoney(totalAdjust)}`, margin, doc.y + 2);
   doc.text(`Total gross pay: ${formatMoney(totalGross)}`, margin, doc.y + 2);
+
+  drawAdjustments(doc, records, margin, pageW, pageH);
 
   return doc;
 }
