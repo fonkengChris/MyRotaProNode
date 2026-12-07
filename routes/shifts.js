@@ -40,6 +40,7 @@ const {
   draftContextForShift,
   isoWeekRange,
 } = require('../services/draftPublishing');
+const { getShiftHandover } = require('../services/shiftHandover');
 
 // Draft (unpublished auto-generated) assignments are shown only to rota editors, and only
 // when asked for (the Rota Editor). Everything else, My Schedule included, sees live work.
@@ -381,6 +382,29 @@ router.get('/:id', async (req, res) => {
     res.json(wantsDrafts(req) ? shift : stripDraftAssignments(shift));
   } catch (error) {
     res.status(500).json({ error: 'Failed to fetch shift' });
+  }
+});
+
+// Who the viewer takes this shift over from and hands it over to (My Schedule).
+// Open to staff assigned to the shift, and to rota viewers within their home scope.
+router.get('/:id/handover', async (req, res) => {
+  try {
+    const shift = await Shift.findById(req.params.id);
+    if (!shift) {
+      return res.status(404).json({ error: 'Shift not found' });
+    }
+    const viewerId = req.user._id.toString();
+    const isAssigned = (shift.assigned_staff || []).some(
+      a => String(a.user_id) === viewerId && isLiveAssignment(a) && a.status !== 'declined'
+    );
+    const canViewRota = hasAccess(req.user, 'rota', 'view') && !keyWorkerOutOfScope(req.user, 'rota', shift.home_id);
+    if (!isAssigned && !canViewRota) {
+      return res.status(403).json({ error: 'You can only view handovers for your own shifts' });
+    }
+    res.json(await getShiftHandover(shift, viewerId));
+  } catch (error) {
+    console.error('Error fetching shift handover:', error);
+    res.status(500).json({ error: 'Failed to fetch shift handover' });
   }
 });
 
