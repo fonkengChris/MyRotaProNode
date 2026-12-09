@@ -1,0 +1,65 @@
+const { buildOutreachWeeks, mondayOf, initialsOf } = require('../../../utils/outreachTimetablePdf');
+
+const home = { _id: 'h1', name: 'Nottingham Community Outreach' };
+const su = (id, name) => ({ _id: id, name });
+const staff = (name, extra = {}) => ({ user_id: { name }, status: 'assigned', ...extra });
+const shift = (o) => ({ home_id: home, service_user_id: null, assigned_staff: [], ...o });
+
+describe('outreach timetable grid', () => {
+  test('mondayOf snaps any date to its Monday', () => {
+    expect(mondayOf('2026-11-08')).toBe('2026-11-02');
+    expect(mondayOf('2026-11-02')).toBe('2026-11-02');
+    expect(mondayOf('nope')).toBeNull();
+  });
+
+  test('initials skip outreach/community words for home fallbacks', () => {
+    expect(initialsOf('Amy Reed')).toBe('AR');
+    expect(initialsOf('Elm Community Outreach', { skipStopWords: true })).toBe('E');
+  });
+
+  test('one row per slot + client, cells read "client/first names", unfilled shows "client/"', () => {
+    const ar = su('a', 'Amy Reed');
+    const ki = su('k', 'Kim Ince');
+    const shifts = [
+      shift({ date: '2026-11-03', start_time: '08:00', end_time: '09:00', service_user_id: ar, assigned_staff: [staff('Seun Ade')] }),
+      shift({ date: '2026-11-04', start_time: '08:00', end_time: '09:00', service_user_id: ar, assigned_staff: [staff('Franklin O'), staff('Sam Lee')] }),
+      shift({ date: '2026-11-06', start_time: '09:30', end_time: '10:00', service_user_id: ki }),
+      // drafts and declines are not shown
+      shift({ date: '2026-11-05', start_time: '08:00', end_time: '09:00', service_user_id: ar,
+        assigned_staff: [staff('Draft Person', { is_draft: true }), staff('No Way', { status: 'declined' })] }),
+      // next week: not in a 1-week export
+      shift({ date: '2026-11-10', start_time: '08:00', end_time: '09:00', service_user_id: ar, assigned_staff: [staff('Seun Ade')] }),
+    ];
+    const { weeks, legend } = buildOutreachWeeks(shifts, { startDate: '2026-11-02', weeks: 1 });
+    expect(weeks).toHaveLength(1);
+    const [w] = weeks;
+    expect(w.days[0]).toBe('2026-11-02');
+    expect(w.rows.map((r) => `${r.label} ${r.client.label}`)).toEqual(['8.00-9.00 AR', '9.30-10.00 KI']);
+    const arRow = w.rows[0];
+    expect(arRow.cells.get('2026-11-03')).toEqual(['Seun']);
+    expect(arRow.cells.get('2026-11-04')).toEqual(['Franklin', 'Sam']);
+    expect(arRow.cells.get('2026-11-05')).toEqual([]);
+    expect(w.rows[1].cells.get('2026-11-06')).toEqual([]);
+    expect(legend.map((c) => c.label).sort()).toEqual(['AR', 'KI']);
+  });
+
+  test('clients sharing initials get distinct labels and colours', () => {
+    const shifts = [
+      shift({ date: '2026-11-02', start_time: '08:00', end_time: '09:00', service_user_id: su('1', 'Amy Reed') }),
+      shift({ date: '2026-11-02', start_time: '08:00', end_time: '09:00', service_user_id: su('2', 'Anna Roberts') }),
+    ];
+    const { weeks, legend } = buildOutreachWeeks(shifts, { startDate: '2026-11-02', weeks: 2 });
+    expect(legend.map((c) => c.label)).toEqual(['AR', 'AR2']);
+    expect(legend[0].colour).not.toEqual(legend[1].colour);
+    expect(weeks[0].rows).toHaveLength(2);
+    expect(weeks[1].rows).toHaveLength(0);
+  });
+
+  test('shifts without a service user fall back to the home', () => {
+    const { weeks } = buildOutreachWeeks(
+      [shift({ date: '2026-11-02', start_time: '10:00', end_time: '11:00', assigned_staff: [staff('Tinashe M')] })],
+      { startDate: '2026-11-02', weeks: 1 }
+    );
+    expect(weeks[0].rows[0].client.label).toBe('N');
+  });
+});

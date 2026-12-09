@@ -13,6 +13,9 @@ const { queueForAssignees } = require('../services/shiftChangeNotifications');
 const { publishDraftAssignments } = require('../services/draftPublishing');
 const { isLiveAssignment } = require('../utils/draftAssignments');
 const { createTimetableHomePdf, homeIdStr, safeFilePart } = require('../utils/timetablePdf');
+const { createOutreachTimetablePdf, mondayOf, addDaysYmd } = require('../utils/outreachTimetablePdf');
+const Home = require('../models/Home');
+require('../models/ServiceUser');
 
 function withTimeout(promise, timeoutMs, timeoutMessage) {
   return Promise.race([
@@ -263,6 +266,85 @@ router.get('/', async (req, res) => {
   } catch (error) {
     console.error('Error fetching timetables:', error);
     res.status(500).json({ error: 'Failed to fetch timetables' });
+  }
+});
+
+// ---- Combined outreach timetable (per city, built live from shifts, never stored) ----
+
+const OUTREACH_MAX_WEEKS = 8;
+const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Cities that have at least one community outreach home, with their homes.
+router.get('/outreach/cities', requireRole(['admin']), async (req, res) => {
+  try {
+    const homes = await Home.find({ service_type: 'community_outreach', is_active: { $ne: false } })
+      .select('name location.city')
+      .lean();
+    const byCity = new Map();
+    for (const h of homes) {
+      const city = String(h.location?.city || '').trim();
+      if (!city) continue;
+      const key = city.toLowerCase();
+      if (!byCity.has(key)) byCity.set(key, { city, homes: [] });
+      byCity.get(key).homes.push({ _id: h._id, name: h.name });
+    }
+    const cities = [...byCity.values()].sort((a, b) => a.city.localeCompare(b.city));
+    res.json(cities);
+  } catch (error) {
+    console.error('Error listing outreach cities:', error);
+    res.status(500).json({ error: 'Failed to list outreach cities' });
+  }
+});
+
+// GET /outreach/pdf?city=Nottingham&start_date=YYYY-MM-DD&weeks=1
+router.get('/outreach/pdf', requireRole(['admin']), async (req, res) => {
+  try {
+    const city = String(req.query.city || '').trim();
+    if (!city) return res.status(400).json({ error: 'city is required' });
+    const startDate = mondayOf(String(req.query.start_date || ''));
+    if (!startDate) return res.status(400).json({ error: 'start_date must be YYYY-MM-DD' });
+    const weeks = Number.parseInt(req.query.weeks || '1', 10);
+    if (!Number.isInteger(weeks) || weeks < 1 || weeks > OUTREACH_MAX_WEEKS) {
+      return res.status(400).json({ error: `weeks must be between 1 and ${OUTREACH_MAX_WEEKS}` });
+    }
+
+    const homes = await Home.find({
+      service_type: 'community_outreach',
+      is_active: { $ne: false },
+      'location.city': { $regex: `^\\s*${escapeRegex(city)}\\s*$`, $options: 'i' }
+    })
+      .select('name location.city')
+      .sort({ name: 1 })
+      .lean();
+    if (!homes.length) {
+      return res.status(404).json({ error: `No community outreach homes found in ${city}` });
+    }
+
+    const endDate = addDaysYmd(startDate, weeks * 7 - 1);
+    const shifts = await Shift.find({
+      ...STAFF_ROTA_FILTER,
+      home_id: { $in: homes.map((h) => h._id) },
+      date: { $gte: startDate, $lte: endDate },
+      is_active: { $ne: false }
+    })
+      .populate('home_id', 'name')
+      .populate('service_user_id', 'name')
+      .populate('assigned_staff.user_id', 'name')
+      .lean();
+
+    const cityName = homes[0].location?.city?.trim() || city;
+    const doc = createOutreachTimetablePdf({ city: cityName, startDate, weeks, shifts, homes });
+    const filename = `${safeFilePart(cityName)}_Outreach_${startDate}${weeks > 1 ? `_${weeks}wk` : ''}.pdf`;
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    doc.pipe(res);
+    doc.end();
+  } catch (error) {
+    console.error('Error generating outreach timetable PDF:', error);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Failed to generate outreach PDF' });
+    }
   }
 });
 
