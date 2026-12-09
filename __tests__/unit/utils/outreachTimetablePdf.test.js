@@ -12,9 +12,12 @@ describe('outreach timetable grid', () => {
     expect(mondayOf('nope')).toBeNull();
   });
 
-  test('initials skip outreach/community words for home fallbacks', () => {
-    expect(initialsOf('Amy Reed')).toBe('AR');
-    expect(initialsOf('Elm Community Outreach', { skipStopWords: true })).toBe('E');
+  test('initials come from the service user name, never the city', () => {
+    expect(initialsOf('Aaron Francis', 'Nottingham')).toBe('AF');
+    expect(initialsOf('Aaron Francis Nottingham', 'Nottingham')).toBe('AF');
+    expect(initialsOf('Aaron Francis (Derby)', 'Derby')).toBe('AF');
+    expect(initialsOf('Derby Aaron Francis', 'derby')).toBe('AF');
+    expect(initialsOf('Mary-Jane Smith', 'Derby')).toBe('MJS');
   });
 
   test('one row per slot + client, cells read "client/first names", unfilled shows "client/"', () => {
@@ -55,11 +58,12 @@ describe('outreach timetable grid', () => {
     expect(weeks[1].rows).toHaveLength(0);
   });
 
-  test('shifts without a service user fall back to the home', () => {
-    const { weeks } = buildOutreachWeeks(
+  test('shifts without a service user get no initials (not the home or city)', () => {
+    const { weeks, legend } = buildOutreachWeeks(
       [shift({ date: '2026-11-02', start_time: '10:00', end_time: '11:00', assigned_staff: [staff('Tinashe M')] })],
-      { startDate: '2026-11-02', weeks: 1 }
+      { startDate: '2026-11-02', weeks: 1, city: 'Nottingham' }
     );
-    expect(weeks[0].rows[0].client.label).toBe('N');
+    expect(weeks[0].rows[0].client.label).toBe('');
+    expect(legend).toHaveLength(0);
   });
 });

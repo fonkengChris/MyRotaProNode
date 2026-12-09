@@ -38,7 +38,8 @@ const CLIENT_COLOURS = [
   { fill: '#B4A7D6', text: '#000000' } // lavender
 ];
 
-const NAME_STOP_WORDS = new Set(['community', 'outreach', 'service', 'services', 'house', 'home', 'the', 'and', 'of']);
+// Shifts with no service user share one uncoloured row group and carry no initials.
+const NO_CLIENT = { id: 'none', name: '', label: '', colour: { fill: '#F2F2F2', text: '#000000' } };
 
 function idStr(v) {
   if (v == null) return '';
@@ -96,12 +97,16 @@ function dotTime(t) {
   return m ? `${Number(m[1])}.${m[2]}` : String(t || '');
 }
 
-function initialsOf(name, { skipStopWords = false } = {}) {
-  let words = String(name || '').trim().split(/\s+/).filter(Boolean);
-  if (skipStopWords) {
-    const kept = words.filter((w) => !NAME_STOP_WORDS.has(w.toLowerCase()));
-    if (kept.length) words = kept;
-  }
+/**
+ * Initials of a service user's name: "Aaron Francis" -> "AF". Bracketed parts and any words of
+ * the city ("Aaron Francis (Derby)", "Aaron Francis Nottingham") are left out.
+ */
+function initialsOf(name, city = '') {
+  const cityWords = new Set(String(city).toLowerCase().split(/\s+/).filter(Boolean));
+  const cleaned = String(name || '').replace(/\([^)]*\)|\[[^\]]*\]/g, ' ');
+  let words = cleaned.trim().split(/[\s\-–—,/]+/).filter(Boolean);
+  const kept = words.filter((w) => !cityWords.has(w.replace(/[^A-Za-z]/g, '').toLowerCase()));
+  if (kept.length) words = kept;
   const letters = words.map((w) => w.replace(/[^A-Za-z]/g, '').charAt(0).toUpperCase()).join('');
   return letters || '?';
 }
@@ -111,22 +116,13 @@ function firstName(name) {
   return s ? s.split(/\s+/)[0] : '';
 }
 
-/**
- * Who the visit is for. A 1-to-1 shift names its service user; any other outreach shift falls
- * back to its home (some services run one home per client).
- */
-function clientOf(shift) {
+/** The service user a visit is for, or null when the shift names none. */
+function clientOf(shift, city) {
   const su = shift.service_user_id;
   if (su && typeof su === 'object' && su.name) {
-    return { id: `su:${idStr(su)}`, name: su.name, initials: initialsOf(su.name) };
+    return { id: `su:${idStr(su)}`, name: su.name, initials: initialsOf(su.name, city) };
   }
-  const home = shift.home_id;
-  const homeName = home && typeof home === 'object' ? home.name : '';
-  return {
-    id: `home:${idStr(home)}`,
-    name: homeName || 'Outreach',
-    initials: initialsOf(homeName, { skipStopWords: true })
-  };
+  return null;
 }
 
 /** Staff on a shift, in the order they were assigned; drafts and declines are left off. */
@@ -162,11 +158,11 @@ function buildClientLegend(clients) {
  * Turn the shifts into week grids. `shifts` must have home_id, service_user_id and
  * assigned_staff.user_id populated with names.
  */
-function buildOutreachWeeks(shifts, { startDate, weeks }) {
+function buildOutreachWeeks(shifts, { startDate, weeks, city = '' }) {
   const clients = new Map();
   for (const s of shifts) {
-    const c = clientOf(s);
-    if (!clients.has(c.id)) clients.set(c.id, c);
+    const c = clientOf(s, city);
+    if (c && !clients.has(c.id)) clients.set(c.id, c);
   }
   const legend = buildClientLegend(clients.values());
 
@@ -179,7 +175,8 @@ function buildOutreachWeeks(shifts, { startDate, weeks }) {
 
     for (const s of shifts) {
       if (!daySet.has(s.date)) continue;
-      const client = legend.get(clientOf(s).id);
+      const found = clientOf(s, city);
+      const client = found ? legend.get(found.id) : NO_CLIENT;
       const key = `${s.start_time}|${s.end_time}|${client.id}`;
       let row = rowMap.get(key);
       if (!row) {
@@ -211,7 +208,9 @@ function buildOutreachWeeks(shifts, { startDate, weeks }) {
 function cellText(row, date) {
   const names = row.cells.get(date);
   if (!names) return null;
-  return `${row.client.label}/${names.join(' & ')}`;
+  const staff = names.join(' & ');
+  if (!row.client.label) return staff || 'Unfilled';
+  return `${row.client.label}/${staff}`;
 }
 
 function drawCell(doc, { x, y, w, h, fill, text, ink = '#000000', bold = true, size = 8, align = 'left' }) {
@@ -240,7 +239,7 @@ function drawCell(doc, { x, y, w, h, fill, text, ink = '#000000', bold = true, s
  */
 function createOutreachTimetablePdf({ city, startDate, weeks, shifts, homes = [] }) {
   const doc = new PDFDocument({ size: 'A4', layout: 'landscape', margin: 20 });
-  const { weeks: grids, legend } = buildOutreachWeeks(shifts, { startDate, weeks });
+  const { weeks: grids, legend } = buildOutreachWeeks(shifts, { startDate, weeks, city });
 
   const margin = 20;
   const pageW = doc.page.width;
