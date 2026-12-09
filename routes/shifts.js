@@ -41,6 +41,7 @@ const {
   isoWeekRange,
 } = require('../services/draftPublishing');
 const { getShiftHandover } = require('../services/shiftHandover');
+const { isKeyWorkerShift, STAFF_ROTA_FILTER, KEY_WORKER_ROTA_FILTER } = require('../utils/rotaKind');
 
 // Draft (unpublished auto-generated) assignments are shown only to rota editors, and only
 // when asked for (the Rota Editor). Everything else, My Schedule included, sees live work.
@@ -83,7 +84,7 @@ async function checkShiftHome(req, res, next) {
 // Get all shifts
 router.get('/', async (req, res) => {
   try {
-    const { home_id, service_id, service_user_id, kind, date, start_date, end_date, user_id } = req.query;
+    const { home_id, service_id, service_user_id, kind, rota, date, start_date, end_date, user_id } = req.query;
     const includeDrafts = wantsDrafts(req);
     const filter = {};
     
@@ -97,8 +98,12 @@ router.get('/', async (req, res) => {
     if (service_user_id && service_user_id !== 'undefined' && service_user_id !== 'null') {
       filter.service_user_id = service_user_id;
     }
+    // kind: one_to_one | background (staff-rota non-1:1) | key_worker. rota: staff | key_worker.
+    // With neither, every shift is returned (My Schedule shows a key worker their visits too).
     if (kind === 'one_to_one') filter.shift_type = 'one_to_one';
-    if (kind === 'background') filter.shift_type = { $ne: 'one_to_one' };
+    if (kind === 'background') Object.assign(filter, { shift_type: { $ne: 'one_to_one' }, ...STAFF_ROTA_FILTER });
+    if (kind === 'key_worker' || rota === 'key_worker') Object.assign(filter, KEY_WORKER_ROTA_FILTER);
+    if (rota === 'staff') Object.assign(filter, STAFF_ROTA_FILTER);
     if (date) filter.date = date;
     if (start_date || end_date) {
       filter.date = {};
@@ -123,7 +128,8 @@ router.get('/', async (req, res) => {
     
     const shifts = await Shift.find(filter)
       .populate('service_id', 'name')
-      .populate('service_user_id', 'name');
+      .populate('service_user_id', 'name')
+      .populate('service_user_ids', 'name');
     res.json(includeDrafts ? shifts : shifts.map(stripDraftAssignments));
   } catch (error) {
     res.status(500).json({ error: 'Failed to fetch shifts' });
@@ -167,7 +173,7 @@ router.get('/available', requireAccess('shift_selection', 'visible'), async (req
     // Filter to shifts that need more staff and user isn't already assigned to.
     // 1-to-1 shifts are admin-assigned, never offered for self-selection.
     const availableShifts = shifts.filter(shift => {
-      if (isOneToOne(shift)) return false;
+      if (isOneToOne(shift) || isKeyWorkerShift(shift)) return false;
       const currentAssignments = shift.assigned_staff || [];
       const requiredStaff = shift.required_staff_count || 1;
       
@@ -414,6 +420,8 @@ const EDITABLE_SHIFT_FIELDS = [
   'home_id',
   'service_id',
   'service_user_id',
+  'rota',
+  'service_user_ids',
   'date',
   'start_time',
   'end_time',
@@ -434,7 +442,35 @@ function pickShiftFields(body) {
   if (data.service_user_id && typeof data.service_user_id === 'object') {
     data.service_user_id = data.service_user_id._id || data.service_user_id.id || null;
   }
+  if (data.rota !== undefined && data.rota !== 'key_worker') data.rota = 'staff';
+  if (Array.isArray(data.service_user_ids)) {
+    data.service_user_ids = data.service_user_ids
+      .map((su) => (su && typeof su === 'object' ? su._id || su.id : su))
+      .filter(Boolean);
+  }
   return data;
+}
+
+// Key worker rota shifts are admin-managed; their optional service users must live at the
+// shift's home. Returns { status, error, details } to send, or null when valid.
+async function checkKeyWorkerRotaRules(req, merged, existing) {
+  const touches = isKeyWorkerShift(merged) || (existing && isKeyWorkerShift(existing));
+  if (!touches) return null;
+  if (req.user.role !== 'admin') {
+    return { status: 403, error: 'Only admins can manage the key worker rota' };
+  }
+  if (!isKeyWorkerShift(merged)) return null;
+  if (isOneToOne(merged.shift_type)) {
+    return { status: 400, error: 'Validation failed', details: ['A key worker shift cannot be a 1-to-1 shift'] };
+  }
+  const ids = merged.service_user_ids || [];
+  if (ids.length) {
+    const count = await ServiceUser.countDocuments({ _id: { $in: ids }, home_id: merged.home_id, is_active: { $ne: false } });
+    if (count !== new Set(ids.map(String)).size) {
+      return { status: 400, error: 'Validation failed', details: ["Every service user must be active and belong to this shift's home"] };
+    }
+  }
+  return null;
 }
 
 // Validate 1-to-1 rules for the merged (existing + incoming) shift data. Returns an
@@ -477,7 +513,7 @@ router.post('/', requireRole(['admin', 'key_worker', 'senior_staff']), requireAc
     if (keyWorkerOutOfScope(req.user, 'rota', data.home_id)) {
       return res.status(403).json(OUT_OF_SCOPE);
     }
-    if (isOneToOne(data.shift_type) && data.required_staff_count === undefined) {
+    if ((isOneToOne(data.shift_type) || isKeyWorkerShift(data)) && data.required_staff_count === undefined) {
       data.required_staff_count = 1;
     }
 
@@ -491,7 +527,7 @@ router.post('/', requireRole(['admin', 'key_worker', 'senior_staff']), requireAc
       });
     }
 
-    const ruleError = await checkOneToOneRules(req, data, null);
+    const ruleError = await checkKeyWorkerRotaRules(req, data, null) || await checkOneToOneRules(req, data, null);
     if (ruleError) {
       const { status, ...body } = ruleError;
       return res.status(status).json(body);
@@ -521,9 +557,10 @@ router.put('/:id', requireRole(['admin', 'key_worker', 'senior_staff']), require
     if (data.home_id && keyWorkerOutOfScope(req.user, 'rota', data.home_id)) {
       return res.status(403).json(OUT_OF_SCOPE);
     }
+    delete data.rota; // a shift stays on the rota it was created on
     const merged = { ...shift.toObject(), ...data };
 
-    const ruleError = await checkOneToOneRules(req, merged, shift);
+    const ruleError = await checkKeyWorkerRotaRules(req, merged, shift) || await checkOneToOneRules(req, merged, shift);
     if (ruleError) {
       const { status, ...body } = ruleError;
       return res.status(status).json(body);
@@ -551,6 +588,9 @@ router.delete('/:id', requireRole(['admin', 'key_worker', 'senior_staff']), requ
     }
     if (isOneToOne(existing) && !hasAccess(req.user, 'rota')) {
       return res.status(403).json({ error: 'You do not have access to delete 1-to-1 shifts' });
+    }
+    if (isKeyWorkerShift(existing) && req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'Only admins can manage the key worker rota' });
     }
     await Shift.findByIdAndDelete(req.params.id);
     queueForAssignees(req.user._id, [existing], 'cancelled');
@@ -705,6 +745,10 @@ router.post('/assign-preview', async (req, res) => {
         results[shift._id] = { outcome: 'blocked', message: 'Only admins can assign staff to 1-to-1 shifts' };
         continue;
       }
+      if (isKeyWorkerShift(shift)) {
+        results[shift._id] = { outcome: 'blocked', message: 'Key worker shifts are assigned by admins on the key worker rota' };
+        continue;
+      }
       const decision = await evaluateAssignment({ shift, userId, currentUser: req.user, override: false, capPolicy });
       if (decision.error) {
         results[shift._id] = { outcome: 'blocked', message: decision.error.body.message || decision.error.body.error };
@@ -762,6 +806,19 @@ router.post('/:id/assign', async (req, res) => {
     if (isOneToOne(shift) && !hasAccess(currentUser, 'rota')) {
       const denied = 'You do not have access to assign staff to 1-to-1 shifts';
       return res.status(403).json({ error: denied, message: denied });
+    }
+
+    // Key worker rota: admins only, and only key workers can be placed on it.
+    if (isKeyWorkerShift(shift)) {
+      if (currentUser.role !== 'admin') {
+        const denied = 'Only admins can manage the key worker rota';
+        return res.status(403).json({ error: denied, message: denied });
+      }
+      const assignee = await User.findById(user_id).select('role');
+      if (!assignee || assignee.role !== 'key_worker') {
+        const msg = 'Only key workers can be assigned to key worker shifts';
+        return res.status(400).json({ error: msg, message: msg });
+      }
     }
 
     const decision = await evaluateAssignment({ shift, userId: String(user_id), currentUser, override, capPolicy });
@@ -889,8 +946,8 @@ async function copyWeek(req, { homeId, monday, targetMonday, includeUnassigned, 
   const hasStaff = (shift) => shift.assigned_staff.some(isAllocated);
 
   const [sourceShifts, existingShifts] = await Promise.all([
-    Shift.find({ home_id: homeId, is_active: true, date: weekDates(monday) }),
-    Shift.find({ home_id: homeId, is_active: true, date: weekDates(targetMonday) }),
+    Shift.find({ home_id: homeId, is_active: true, date: weekDates(monday), ...STAFF_ROTA_FILTER }),
+    Shift.find({ home_id: homeId, is_active: true, date: weekDates(targetMonday), ...STAFF_ROTA_FILTER }),
   ]);
   // Background shifts go first: a copied 1-to-1 is judged against its staff member's background
   // shift. Staffed ones then go before unstaffed, so they get first pick of a matching shift.
@@ -1135,7 +1192,7 @@ router.post('/publish-drafts', requireRole(['admin']), async (req, res) => {
       return res.status(400).json({ error: 'week_start must be a Monday in YYYY-MM-DD format' });
     }
     const { start, end } = isoWeekRange(monday.format('YYYY-MM-DD'));
-    const weekFilter = { home_id: homeId, date: { $gte: start, $lte: end } };
+    const weekFilter = { home_id: homeId, date: { $gte: start, $lte: end }, ...STAFF_ROTA_FILTER };
 
     const published = await publishDraftAssignments(weekFilter, { 'a.draft_timetable_id': null }, req.user._id);
     const timetable = await findUnpublishedTimetable([homeId], start, end);
@@ -1175,7 +1232,7 @@ router.post('/discard-drafts', requireRole(['admin', 'key_worker']), requireAcce
       return res.status(403).json(OUT_OF_SCOPE);
     }
     const { start, end } = isoWeekRange(monday.format('YYYY-MM-DD'));
-    const filter = { home_id: homeId, date: { $gte: start, $lte: end }, 'assigned_staff.is_draft': true };
+    const filter = { home_id: homeId, date: { $gte: start, $lte: end }, 'assigned_staff.is_draft': true, ...STAFF_ROTA_FILTER };
 
     const shifts = await Shift.find(filter).select('assigned_staff.is_draft').lean();
     const discarded = shifts.reduce((n, s) => n + s.assigned_staff.filter(isDraftAssignment).length, 0);
@@ -1218,6 +1275,9 @@ async function removeFlagged(req, res) {
   }
   if (isOneToOne(shift) && !hasAccess(req.user, 'rota')) {
     return res.status(403).json({ error: 'You do not have access to unassign staff from 1-to-1 shifts' });
+  }
+  if (isKeyWorkerShift(shift) && req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Only admins can manage the key worker rota' });
   }
   const removed = shift.assigned_staff.find((a) => a.user_id.toString() === String(req.params.userId));
   try {
@@ -1421,6 +1481,9 @@ router.delete('/:id/assign/:userId', requireRole(['admin', 'key_worker', 'senior
     
     if (isOneToOne(shift) && !hasAccess(req.user, 'rota')) {
       return res.status(403).json({ error: 'You do not have access to unassign staff from 1-to-1 shifts' });
+    }
+    if (isKeyWorkerShift(shift) && req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'Only admins can manage the key worker rota' });
     }
 
     const removed = shift.assigned_staff.find((a) => a.user_id.toString() === String(req.params.userId));

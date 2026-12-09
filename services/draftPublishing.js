@@ -2,6 +2,7 @@ const moment = require('moment-timezone');
 const Shift = require('../models/Shift');
 const Timetable = require('../models/Timetable');
 const { queueShiftChanges } = require('./shiftChangeNotifications');
+const { isKeyWorkerShift, STAFF_ROTA_FILTER, KEY_WORKER_ROTA_FILTER } = require('../utils/rotaKind');
 
 /**
  * Turn draft assignments into live allocations (see utils/draftAssignments.js).
@@ -66,13 +67,25 @@ async function findUnpublishedTimetable(homeIds, startYmd, endYmd = startYmd) {
  * Auto Generate drafts. Returns null for a live assignment.
  */
 async function draftContextForShift(shift) {
+  // Key worker rota: drafts are per Mon–Sun week across all homes (Apply patterns), never
+  // part of a staff timetable.
+  if (isKeyWorkerShift(shift)) {
+    const { start, end } = isoWeekRange(shift.date);
+    const weekHasDrafts = await Shift.exists({
+      ...KEY_WORKER_ROTA_FILTER,
+      date: { $gte: start, $lte: end },
+      'assigned_staff.is_draft': true
+    });
+    return weekHasDrafts ? { is_draft: true, draft_timetable_id: null } : null;
+  }
   const timetable = await findUnpublishedTimetable([shift.home_id], shift.date);
   if (timetable) return { is_draft: true, draft_timetable_id: timetable._id };
   const { start, end } = isoWeekRange(shift.date);
   const weekHasDrafts = await Shift.exists({
     home_id: shift.home_id,
     date: { $gte: start, $lte: end },
-    'assigned_staff.is_draft': true
+    'assigned_staff.is_draft': true,
+    ...STAFF_ROTA_FILTER
   });
   return weekHasDrafts ? { is_draft: true, draft_timetable_id: null } : null;
 }

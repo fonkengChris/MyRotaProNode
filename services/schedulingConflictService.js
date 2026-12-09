@@ -6,6 +6,7 @@ const User = require('../models/User');
 const SolverSettings = require('../models/SolverSettings');
 const { restHoursBetween, minRestHoursBetween, capHoursAfterBreak, computeBreakDeduction } = require('../utils/shiftHours');
 const Home = require('../models/Home');
+const { STAFF_ROTA_FILTER } = require('../utils/rotaKind');
 const {
   isOneToOne,
   shiftWindow,
@@ -377,7 +378,8 @@ class SchedulingConflictService {
       // Get all shifts in the date range for the home
       const shifts = await Shift.find({
         home_id: homeId,
-        date: { $gte: startDate, $lte: endDate }
+        date: { $gte: startDate, $lte: endDate },
+        ...STAFF_ROTA_FILTER // home staffing only; key worker visits are a separate rota
       }).populate('assigned_staff.user_id', 'name email');
 
       // Get all approved time-off requests for staff in the home

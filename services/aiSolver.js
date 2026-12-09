@@ -76,6 +76,7 @@ function isWeekendYmd(ymd) {
 
 
 const { isOneToOne, extraRosteredHours } = require('../utils/oneToOne');
+const { isKeyWorkerShift, STAFF_ROTA_FILTER } = require('../utils/rotaKind');
 const { availabilityConflict } = require('../utils/availability');
 const { isLongShift, hasLongShiftSkill } = require('../utils/longShift');
 const { queueShiftChanges } = require('./shiftChangeNotifications');
@@ -300,6 +301,8 @@ class AISolver {
       
       // 1-to-1 shifts are created and assigned by admins only; the solver never fills them.
       // Their uncovered hours still count towards each person's weekly limits.
+      // Key worker rota shifts are a separate, admin-managed rota and never part of home staffing.
+      shifts = shifts.filter((shift) => !isKeyWorkerShift(shift));
       const oneToOneShifts = shifts.filter((shift) => isOneToOne(shift));
       shifts = shifts.filter((shift) => !isOneToOne(shift));
       await this.loadBreakPolicies([...shifts, ...oneToOneShifts]);
@@ -582,7 +585,8 @@ class AISolver {
           start_time: generatedShift.start_time,
           end_time: generatedShift.end_time,
           service_id: serviceObjectId,
-          shift_type: { $ne: 'one_to_one' }
+          shift_type: { $ne: 'one_to_one' },
+          ...STAFF_ROTA_FILTER
         });
         if (existing) {
           continue;

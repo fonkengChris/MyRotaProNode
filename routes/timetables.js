@@ -1,4 +1,5 @@
 const express = require('express');
+const { STAFF_ROTA_FILTER } = require('../utils/rotaKind');
 const mongoose = require('mongoose');
 const router = express.Router();
 const Timetable = require('../models/Timetable');
@@ -145,7 +146,8 @@ async function getShiftObjectIdsToRemoveForTimetable(timetable) {
     const inRange = await Shift.find({
       home_id: { $in: homeIds },
       date: { $gte: startStr, $lte: endStr },
-      shift_type: { $ne: 'one_to_one' }
+      shift_type: { $ne: 'one_to_one' },
+      ...STAFF_ROTA_FILTER // key worker rota shifts are not the timetable's either
     })
       .select('_id')
       .lean();

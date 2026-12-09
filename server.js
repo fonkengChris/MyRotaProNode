@@ -35,6 +35,7 @@ const overtimeRoutes = require('./routes/overtime');
 const pushRoutes = require('./routes/push');
 const organizationSettingsRoutes = require('./routes/organizationSettings');
 const keyWorkerAccessRoutes = require('./routes/keyWorkerAccess');
+const keyWorkerRotaRoutes = require('./routes/keyWorkerRota');
 
 // Import middleware
 const { authenticateToken } = require('./middleware/auth');
@@ -156,6 +157,7 @@ app.use('/api/overtime', authenticateToken, overtimeRoutes);
 app.use('/api/push', authenticateToken, pushRoutes);
 app.use('/api/organization-settings', authenticateToken, organizationSettingsRoutes);
 app.use('/api/key-worker-access', authenticateToken, keyWorkerAccessRoutes);
+app.use('/api/key-worker-rota', authenticateToken, keyWorkerRotaRoutes);
 
 // Health check endpoint
 app.get('/api/health', (req, res) => {

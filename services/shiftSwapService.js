@@ -7,6 +7,7 @@ const ShiftSwap = require('../models/ShiftSwap');
 const Home = require('../models/Home');
 const SchedulingConflictService = require('./schedulingConflictService');
 const { isOneToOne, shiftDateOffset } = require('../utils/oneToOne');
+const { isKeyWorkerShift, STAFF_ROTA_FILTER } = require('../utils/rotaKind');
 const { shiftStartDate } = require('../utils/shiftTime');
 const { paidHoursAfterBreak } = require('../utils/shiftHours');
 const { isLiveAssignment, liveAssignmentMatch } = require('../utils/draftAssignments');
@@ -71,6 +72,9 @@ class ShiftSwapService {
     }
     if (isOneToOne(shift)) {
       return [{ type: 'one_to_one_shift', message: `${label} is a 1-to-1 shift; only admins can reassign 1-to-1 shifts` }];
+    }
+    if (isKeyWorkerShift(shift)) {
+      return [{ type: 'key_worker_shift', message: `${label} is on the key worker rota; only admins can change it` }];
     }
     if (hasStarted(shift, now)) {
       return [{ type: 'shift_started', message: `${label} has already started` }];
@@ -283,6 +287,7 @@ class ShiftSwapService {
       assigned_staff: { $elemMatch: liveAssignmentMatch(userId) },
       is_active: true,
       shift_type: { $ne: 'one_to_one' },
+      ...STAFF_ROTA_FILTER,
       ...(start_date && end_date && { date: { $gte: start_date, $lte: end_date } }),
       ...(home_id && { home_id }),
     }).populate('service_id', 'name').populate('home_id', 'name break_policy');
@@ -300,6 +305,7 @@ class ShiftSwapService {
             'assigned_staff.user_id': { $ne: userId },
             is_active: true,
             shift_type: { $ne: 'one_to_one' },
+            ...STAFF_ROTA_FILTER,
             _id: { $ne: userShift._id },
           }).populate('assigned_staff.user_id', 'name email role +key_worker_access').populate('service_id', 'name');
 

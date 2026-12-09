@@ -13,11 +13,13 @@ const moment = require('moment-timezone');
 const Shift = require('../models/Shift');
 const { shiftStartDate, shiftEndDate } = require('../utils/shiftTime');
 const { isOneToOne } = require('../utils/oneToOne');
+const { isKeyWorkerShift } = require('../utils/rotaKind');
 const { isLiveAssignment } = require('../utils/draftAssignments');
 
 const HANDOVER_WINDOW_MINUTES = 60;
 
 function sameKind(a, b) {
+  if (isKeyWorkerShift(a) || isKeyWorkerShift(b)) return false; // key worker visits have no handover
   if (isOneToOne(a) !== isOneToOne(b)) return false;
   if (!isOneToOne(a)) return true;
   const idOf = v => String(v?._id || v || '');

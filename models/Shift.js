@@ -53,6 +53,20 @@ const shiftSchema = new mongoose.Schema({
     ref: 'ServiceUser',
     default: null
   },
+  // Which rota the shift belongs to. 'staff' = the regular home rota (default; legacy docs
+  // without the field count as staff). 'key_worker' = a key worker's visit to a home, kept
+  // out of home staffing/coverage, the solver, copy-week, timetables and swaps but treated as
+  // a real shift for the key worker (attendance, payroll, rest, caps). See utils/rotaKind.js.
+  rota: {
+    type: String,
+    enum: ['staff', 'key_worker'],
+    default: 'staff'
+  },
+  // Optional service users a key worker visit is for (key_worker rota only).
+  service_user_ids: [{
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'ServiceUser'
+  }],
   required_staff_count: {
     type: Number,
     required: [true, 'Required staff count is required'],
@@ -179,6 +193,7 @@ shiftSchema.index({ 'assigned_staff.hours_cap_exception_status': 1 });
 shiftSchema.index({ is_active: 1 });
 shiftSchema.index({ 'assigned_staff.draft_timetable_id': 1 });
 shiftSchema.index({ service_user_id: 1, date: 1 });
+shiftSchema.index({ rota: 1, date: 1 });
 // Supports the attendance scheduler scan (today's shifts still awaiting clock-in).
 // Keyed on clock_in_time (null) so docs predating the attendance fields still match.
 shiftSchema.index({ date: 1, 'assigned_staff.clock_in_time': 1 });
@@ -194,6 +209,22 @@ shiftSchema.pre('validate', function(next) {
     this.invalidate('service_user_id', 'A 1-to-1 shift must be linked to a service user');
   } else if (this.shift_type !== 'one_to_one' && this.service_user_id) {
     this.invalidate('service_user_id', 'Only 1-to-1 shifts can be linked to a service user');
+  }
+  next();
+});
+
+// Key worker visits: one person each, never a 1-to-1. service_user_ids only on key worker shifts.
+shiftSchema.pre('validate', function(next) {
+  if (this.rota === 'key_worker') {
+    if (this.shift_type === 'one_to_one') {
+      this.invalidate('shift_type', 'A key worker shift cannot be a 1-to-1 shift');
+    }
+    if (this.required_staff_count !== 1) this.required_staff_count = 1;
+    if ((this.assigned_staff || []).length > 1) {
+      this.invalidate('assigned_staff', 'A key worker shift has exactly one key worker');
+    }
+  } else if ((this.service_user_ids || []).length) {
+    this.invalidate('service_user_ids', 'Only key worker shifts can list service users');
   }
   next();
 });
@@ -244,6 +275,8 @@ shiftSchema.virtual('publicInfo').get(function() {
     end_time: this.end_time,
     shift_type: this.shift_type,
     service_user_id: this.service_user_id,
+    rota: this.rota || 'staff',
+    service_user_ids: this.service_user_ids,
     required_staff_count: this.required_staff_count,
     assigned_staff: this.assigned_staff,
     is_urgent: this.is_urgent,
@@ -349,7 +382,7 @@ function queueTimetableSync(changes) {
 
 // Paths that appear in a timetable snapshot. Attendance bookkeeping (reminder timestamps,
 // clock times) is deliberately excluded so the per-minute scheduler doesn't trigger rebuilds.
-const SNAPSHOT_PATH = /^(home_id|service_id|date|start_time|end_time|shift_type|required_staff_count|notes|is_active|assigned_staff(\.\d+(\.(user_id|status|assigned_at|is_draft))?)?)$/;
+const SNAPSHOT_PATH = /^(rota|home_id|service_id|date|start_time|end_time|shift_type|required_staff_count|notes|is_active|assigned_staff(\.\d+(\.(user_id|status|assigned_at|is_draft))?)?)$/;
 
 shiftSchema.post('init', function() {
   this.$locals.syncOrigin = { home_id: this.home_id, date: this.date };

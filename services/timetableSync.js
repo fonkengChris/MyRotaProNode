@@ -1,5 +1,6 @@
 const Timetable = require('../models/Timetable');
 const Shift = require('../models/Shift');
+const { STAFF_ROTA_FILTER } = require('../utils/rotaKind');
 const SchedulingConflictService = require('./schedulingConflictService');
 const { getShiftHourBreakdown } = require('../utils/shiftHours');
 
@@ -86,7 +87,8 @@ async function buildTimetableSnapshot(timetable) {
 
       const weekShifts = await Shift.find({
         home_id: { $in: timetable.home_ids },
-        date: { $gte: ymd(weekStart), $lte: ymd(weekEnd) }
+        date: { $gte: ymd(weekStart), $lte: ymd(weekEnd) },
+        ...STAFF_ROTA_FILTER
       }).populate('assigned_staff.user_id', 'name role type');
 
       let weekConflicts = 0;

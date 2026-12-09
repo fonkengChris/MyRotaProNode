@@ -44,7 +44,9 @@ function snapshot(shift) {
 
 function describeShift(shift, homeNames) {
   const day = moment(shift.date, 'YYYY-MM-DD').format('ddd D MMM');
-  const type = shift.shift_type === 'one_to_one' ? '1-to-1' : String(shift.shift_type).replace(/[-_]/g, ' ');
+  const type = shift.rota === 'key_worker'
+    ? 'key worker shift'
+    : shift.shift_type === 'one_to_one' ? '1-to-1' : String(shift.shift_type).replace(/[-_]/g, ' ');
   const home = homeNames.get(shift.home_id);
   return `${day}, ${shift.start_time}–${shift.end_time} (${type})${home ? ` at ${home}` : ''}`;
 }
