@@ -1,4 +1,4 @@
-const { buildOutreachWeeks, mondayOf, initialsOf } = require('../../../utils/outreachTimetablePdf');
+const { buildOutreachWeeks, mondayOf, initialsOf, clientNameFromHome } = require('../../../utils/outreachTimetablePdf');
 
 const home = { _id: 'h1', name: 'Nottingham Community Outreach' };
 const su = (id, name) => ({ _id: id, name });
@@ -58,7 +58,28 @@ describe('outreach timetable grid', () => {
     expect(weeks[1].rows).toHaveLength(0);
   });
 
-  test('shifts without a service user get no initials (not the home or city)', () => {
+  test('per-client homes: client comes from the home name without "Outreach" or the city', () => {
+    expect(clientNameFromHome('Outreach Nottingham AG', 'Nottingham')).toBe('AG');
+    expect(clientNameFromHome('Derby Outreach - Aaron Francis', 'Derby')).toBe('Aaron Francis');
+    expect(clientNameFromHome('Outreach Nottingham', 'Nottingham')).toBe('');
+
+    const ag = { _id: 'h-ag', name: 'Outreach Nottingham AG' };
+    const af = { _id: 'h-af', name: 'Outreach Nottingham Aaron Francis' };
+    const kw = { _id: 'h-kw', name: 'Outreach Nottingham KW' };
+    const { weeks, legend } = buildOutreachWeeks(
+      [
+        shift({ home_id: ag, date: '2026-12-07', start_time: '08:00', end_time: '08:30', assigned_staff: [staff('Tinashe M')] }),
+        shift({ home_id: af, date: '2026-12-07', start_time: '09:00', end_time: '10:00' }),
+        shift({ home_id: kw, date: '2026-12-07', start_time: '10:00', end_time: '11:00' }),
+      ],
+      { startDate: '2026-12-07', weeks: 1, city: 'Nottingham', homeClients: new Map([['h-kw', 'Kemi Williams']]) }
+    );
+    expect(weeks[0].rows.map((r) => r.client.label)).toEqual(['AG', 'AF', 'KW']);
+    expect(legend.find((c) => c.label === 'KW').name).toBe('Kemi Williams');
+    expect(new Set(legend.map((c) => c.colour.fill)).size).toBe(3);
+  });
+
+  test('shifts with no service user and no client in the home name get no initials', () => {
     const { weeks, legend } = buildOutreachWeeks(
       [shift({ date: '2026-11-02', start_time: '10:00', end_time: '11:00', assigned_staff: [staff('Tinashe M')] })],
       { startDate: '2026-11-02', weeks: 1, city: 'Nottingham' }

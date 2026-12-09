@@ -15,7 +15,7 @@ const { isLiveAssignment } = require('../utils/draftAssignments');
 const { createTimetableHomePdf, homeIdStr, safeFilePart } = require('../utils/timetablePdf');
 const { createOutreachTimetablePdf, mondayOf, addDaysYmd } = require('../utils/outreachTimetablePdf');
 const Home = require('../models/Home');
-require('../models/ServiceUser');
+const ServiceUser = require('../models/ServiceUser');
 
 function withTimeout(promise, timeoutMs, timeoutMessage) {
   return Promise.race([
@@ -332,8 +332,19 @@ router.get('/outreach/pdf', requireRole(['admin']), async (req, res) => {
       .populate('assigned_staff.user_id', 'name')
       .lean();
 
+    // A home with exactly one active service user is that client's home.
+    const serviceUsers = await ServiceUser.find({ home_id: { $in: homes.map((h) => h._id) }, is_active: { $ne: false } })
+      .select('name home_id')
+      .lean();
+    const suByHome = new Map();
+    for (const su of serviceUsers) {
+      const k = String(su.home_id);
+      suByHome.set(k, [...(suByHome.get(k) || []), su.name]);
+    }
+    const homeClients = new Map([...suByHome].filter(([, names]) => names.length === 1).map(([k, names]) => [k, names[0]]));
+
     const cityName = homes[0].location?.city?.trim() || city;
-    const doc = createOutreachTimetablePdf({ city: cityName, startDate, weeks, shifts, homes });
+    const doc = createOutreachTimetablePdf({ city: cityName, startDate, weeks, shifts, homes, homeClients });
     const filename = `${safeFilePart(cityName)}_Outreach_${startDate}${weeks > 1 ? `_${weeks}wk` : ''}.pdf`;
 
     res.setHeader('Content-Type', 'application/pdf');
