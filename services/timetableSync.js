@@ -69,7 +69,9 @@ function calculateEmploymentDistribution(shifts) {
  * Build weekly snapshots from the live shifts in the timetable's homes and date range.
  * Errors in a single week are collected rather than thrown so the other weeks still build.
  */
-async function buildTimetableSnapshot(timetable) {
+async function buildTimetableSnapshot(timetable, { checkConflicts = true } = {}) {
+  // home_ids may be populated (route handlers populate them for names); queries need plain ids.
+  const homeIds = (timetable.home_ids || []).map(h => (h && h._id ? h._id : h));
   let totalShifts = 0;
   let totalHours = 0;
   let totalAssignments = 0;
@@ -86,13 +88,14 @@ async function buildTimetableSnapshot(timetable) {
       weekEnd.setDate(weekEnd.getDate() + 6);
 
       const weekShifts = await Shift.find({
-        home_id: { $in: timetable.home_ids },
+        home_id: { $in: homeIds },
         date: { $gte: ymd(weekStart), $lte: ymd(weekEnd) },
+        is_active: { $ne: false },
         ...STAFF_ROTA_FILTER
       }).populate('assigned_staff.user_id', 'name role type');
 
       let weekConflicts = 0;
-      for (const homeId of timetable.home_ids) {
+      for (const homeId of checkConflicts ? homeIds : []) {
         try {
           const conflicts = await SchedulingConflictService.getHomeConflicts(homeId, ymd(weekStart), ymd(weekEnd));
           weekConflicts += conflicts.totalConflicts;
@@ -169,6 +172,37 @@ function applySnapshot(timetable, snapshot) {
   timetable.total_assignments = snapshot.totalAssignments;
   timetable.average_weekly_hours = timetable.total_weeks > 0 ? snapshot.totalHours / timetable.total_weeks : 0;
   timetable.conflicts_detected = snapshot.totalConflicts;
+}
+
+// Compact fingerprint of what a snapshot shows, to tell whether the stored copy has drifted.
+function snapshotSignature(weeklyRotas) {
+  return JSON.stringify((weeklyRotas || []).map(week => (week.shifts || []).map(s => [
+    String(s.shift_id), String(s.home_id), s.date, s.start_time, s.end_time, s.shift_type, s.required_staff_count,
+    (s.assigned_staff || []).map(a => [String(a.user_id), a.name, a.status, a.is_draft === true])
+  ])));
+}
+
+/**
+ * Swap a loaded timetable's stored snapshot for one built from the live shifts, in memory, so
+ * the view and PDF export always match the rota. The stored snapshot is only refreshed in the
+ * background (and can lag: a restart inside the debounce window, a failed rebuild, a staff
+ * rename/delete that never touches a Shift), so readers must not trust it. Status and conflict
+ * counts are left as stored. Archived and not-yet-generated timetables are returned untouched.
+ * If the live copy differs from the stored one, a background save is queued to catch it up.
+ */
+async function withLiveSnapshot(timetable) {
+  if (!timetable || !SYNCABLE_STATUSES.includes(timetable.status) || !timetable.generation_completed_at) {
+    return timetable;
+  }
+  const snapshot = await buildTimetableSnapshot(timetable, { checkConflicts: false });
+  if (snapshot.errors.length > 0) return timetable;
+
+  const stale = snapshotSignature(timetable.weekly_rotas) !== snapshotSignature(snapshot.weeklyRotas);
+  const conflicts = timetable.conflicts_detected;
+  applySnapshot(timetable, snapshot);
+  timetable.conflicts_detected = conflicts;
+  if (stale) scheduleSync(timetable._id.toString());
+  return timetable;
 }
 
 async function syncTimetable(timetableId) {
@@ -257,5 +291,6 @@ module.exports = {
   applySnapshot,
   calculateEmploymentDistribution,
   queueTimetableSyncForShifts,
-  syncTimetable
+  syncTimetable,
+  withLiveSnapshot
 };

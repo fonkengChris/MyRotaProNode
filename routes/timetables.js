@@ -8,7 +8,7 @@ const Rota = require('../models/Rota');
 const User = require('../models/User');
 const { requireRole, getUserHomeIds } = require('../middleware/auth');
 const { body, validationResult } = require('express-validator');
-const { buildTimetableSnapshot, applySnapshot } = require('../services/timetableSync');
+const { buildTimetableSnapshot, applySnapshot, withLiveSnapshot } = require('../services/timetableSync');
 const { queueForAssignees } = require('../services/shiftChangeNotifications');
 const { publishDraftAssignments } = require('../services/draftPublishing');
 const { isLiveAssignment } = require('../utils/draftAssignments');
@@ -365,12 +365,13 @@ router.get('/:id', async (req, res) => {
     const timetable = await Timetable.findById(req.params.id)
       .populate('home_ids', 'name location')
       .populate('service_id', 'name')
-      .populate('generated_by', 'name email')
-      .populate('weekly_rotas.shifts.assigned_staff.user_id', 'name email role type');
-    
+      .populate('generated_by', 'name email');
+
     if (!timetable) {
       return res.status(404).json({ error: 'Timetable not found' });
     }
+    // Show the rota as it is now, not the stored snapshot (which can lag behind shift edits).
+    await withLiveSnapshot(timetable);
     
     if (req.user.role !== 'admin') {
       if (!canStaffViewTimetable(timetable, req.user)) {
@@ -777,7 +778,7 @@ router.get('/:id/weekly-breakdown', async (req, res) => {
   }
 });
 
-// PDF export for one home (snapshot data)
+// PDF export for one home (live shift data; archived timetables print their frozen snapshot)
 router.get('/:id/homes/:homeId/pdf', async (req, res) => {
   try {
     const { homeId } = req.params;
@@ -790,6 +791,8 @@ router.get('/:id/homes/:homeId/pdf', async (req, res) => {
     if (!timetable) {
       return res.status(404).json({ error: 'Timetable not found' });
     }
+    // Print the rota as it is now, not the stored snapshot (which can lag behind shift edits).
+    await withLiveSnapshot(timetable);
 
     const hasAccess = req.user.role === 'admin'
       ? timetable.canUserAccess(req.user)
