@@ -188,4 +188,38 @@ describe('Key worker rota', () => {
     })).rejects.toThrow(/exactly one/);
     expect(await KeyWorkerPattern.countDocuments()).toBe(0);
   });
+
+  test('the rest rule does not apply to key worker visits, on either side', async () => {
+    const restTypes = (check) => (check.overridableConflicts || []).map((c) => c.conflictType);
+    // Staff shift ends 09:00; a 12:00 start is only 3h later.
+    await createTestShift({
+      home_id: home._id, service_id: service._id, date: TUE, start_time: '06:00', end_time: '09:00',
+      assigned_staff: [{ user_id: keyWorker._id }],
+    });
+    const asStaffShift = await SchedulingConflictService.checkShiftAssignmentConflict(keyWorker._id, TUE, '12:00', '16:00', { shiftType: 'day' });
+    expect(restTypes(asStaffShift)).toContain('insufficient_rest');
+    const asVisit = await SchedulingConflictService.checkShiftAssignmentConflict(keyWorker._id, TUE, '12:00', '16:00', { shiftType: 'day', rota: 'key_worker' });
+    expect(restTypes(asVisit)).not.toContain('insufficient_rest');
+
+    // An existing visit doesn't cause a rest breach for a staff shift either.
+    await createTestShift({
+      rota: 'key_worker', home_id: home._id, service_id: service._id, date: '2026-01-15', start_time: '06:00', end_time: '09:00',
+      assigned_staff: [{ user_id: keyWorker._id }],
+    });
+    const afterVisit = await SchedulingConflictService.checkShiftAssignmentConflict(keyWorker._id, '2026-01-15', '12:00', '16:00', { shiftType: 'day' });
+    expect(restTypes(afterVisit)).not.toContain('insufficient_rest');
+  });
+
+  test('key workers can work in every home', async () => {
+    // Listed in any home's rota staff picker, though no home is on their profile.
+    const listed = await request(app).get('/api/users')
+      .query({ home_id: otherHome._id.toString(), include_key_workers: 'true' }).set(as(admin)).expect(200);
+    expect(listed.body.some((u) => (u.id || u._id) === String(keyWorker._id))).toBe(true);
+    const plain = await request(app).get('/api/users').query({ home_id: otherHome._id.toString() }).set(as(admin)).expect(200);
+    expect(plain.body.some((u) => (u.id || u._id) === String(keyWorker._id))).toBe(false);
+
+    // And can be put on a staff shift there.
+    const shift = await createTestShift({ home_id: otherHome._id, service_id: service._id, date: TUE });
+    await request(app).post(`/api/shifts/${shift._id}/assign`).set(as(admin)).send({ user_id: keyWorker._id.toString() }).expect(200);
+  });
 });

@@ -6,7 +6,7 @@ const User = require('../models/User');
 const SolverSettings = require('../models/SolverSettings');
 const { restHoursBetween, minRestHoursBetween, capHoursAfterBreak, computeBreakDeduction } = require('../utils/shiftHours');
 const Home = require('../models/Home');
-const { STAFF_ROTA_FILTER } = require('../utils/rotaKind');
+const { STAFF_ROTA_FILTER, isKeyWorkerShift } = require('../utils/rotaKind');
 const {
   isOneToOne,
   shiftWindow,
@@ -143,6 +143,7 @@ class SchedulingConflictService {
    *   shift they give up in a swap)
    * @param {Array} [options.plannedShifts] - shifts the user is about to be given but that are not saved
    *   yet (a copy preview); treated as already theirs
+   * @param {string} [options.rota] - rota of the shift being assigned ('key_worker' visits skip the rest rule)
    * @param {boolean} [options.override] - When true, suppress overridable conflicts (only overlap can still block)
    * @returns {Promise<Object>} Conflict information
    */
@@ -247,16 +248,20 @@ class SchedulingConflictService {
 
       // Less than the required rest between this shift and an adjacent-day shift. The
       // requirement depends on the pair (shorter between two outreach shifts), so the
-      // reported gap is the one that falls furthest short.
+      // reported gap is the one that falls furthest short. Key worker visits are exempt from
+      // the rest rule on either side of the pair (overlap is still blocked above).
+      const candidateIsKeyWorkerVisit = options.rota === 'key_worker';
       const restDates = this._restWindowDates(shiftDate);
-      const nearbyShifts = await Shift.find({
+      const nearbyShifts = candidateIsKeyWorkerVisit ? [] : await Shift.find({
         date: { $in: restDates },
         'assigned_staff.user_id': userId,
         ...excludeFilter
-      }).select('date start_time end_time home_id');
+      }).select('date start_time end_time home_id rota');
       let minRest = Infinity;
       let minRestHours = solverSettings.min_rest_hours;
-      for (const s of [...nearbyShifts, ...planned.filter((p) => restDates.includes(p.date))]) {
+      const restPeers = candidateIsKeyWorkerVisit ? [] : [...nearbyShifts, ...planned.filter((p) => restDates.includes(p.date))];
+      for (const s of restPeers) {
+        if (isKeyWorkerShift(s)) continue;
         const rest = restHoursBetween(s, candidate);
         // Ignore overlaps (rest <= 0): those are handled by the overlap check above.
         if (rest === null || rest <= 0) continue;

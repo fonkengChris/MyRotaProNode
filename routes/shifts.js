@@ -41,7 +41,7 @@ const {
   isoWeekRange,
 } = require('../services/draftPublishing');
 const { getShiftHandover } = require('../services/shiftHandover');
-const { isKeyWorkerShift, STAFF_ROTA_FILTER, KEY_WORKER_ROTA_FILTER } = require('../utils/rotaKind');
+const { isKeyWorkerShift, worksInAllHomes, STAFF_ROTA_FILTER, KEY_WORKER_ROTA_FILTER } = require('../utils/rotaKind');
 
 // Draft (unpublished auto-generated) assignments are shown only to rota editors, and only
 // when asked for (the Rota Editor). Everything else, My Schedule included, sees live work.
@@ -149,14 +149,15 @@ router.get('/available', requireAccess('shift_selection', 'visible'), async (req
 
     // Get user's homes if home_ids not provided
     let targetHomeIds = [];
-    if (home_ids) {
+    const user = await User.findById(user_id).select('homes role');
+    if (worksInAllHomes(user)) {
+      // Key workers can work in every home, whatever homes are on their profile.
+      const Home = require('../models/Home');
+      targetHomeIds = (await Home.find({ is_active: { $ne: false } }).distinct('_id')).map(String);
+    } else if (home_ids) {
       targetHomeIds = home_ids.split(',').filter(id => id && id !== 'undefined' && id !== 'null');
-    } else {
-      const User = require('../models/User');
-      const user = await User.findById(user_id).select('homes');
-      if (user && user.homes) {
-        targetHomeIds = user.homes.map(home => home.home_id.toString());
-      }
+    } else if (user && user.homes) {
+      targetHomeIds = user.homes.map(home => home.home_id.toString());
     }
 
     if (targetHomeIds.length === 0) {
@@ -627,6 +628,7 @@ async function evaluateAssignment({ shift, userId, currentUser, override, capPol
       shiftType: shift.shift_type,
       shiftId: shift._id,
       homeId: shift.home_id,
+      rota: shift.rota,
       plannedShifts
     }
   );

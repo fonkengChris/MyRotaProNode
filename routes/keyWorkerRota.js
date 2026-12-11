@@ -273,7 +273,7 @@ router.post('/week/apply-patterns', requireRole(['admin']), async (req, res) => 
 
         const conflict = await SchedulingConflictService.checkShiftAssignmentConflict(
           userId, date, entry.start_time, entry.end_time,
-          { shiftType: entry.shift_type, homeId: entry.home_id }
+          { shiftType: entry.shift_type, homeId: entry.home_id, rota: KEY_WORKER_ROTA }
         );
         if (conflict.hasConflict) {
           skipped.push({ user_id: userId, date, reason: `${describe}: ${conflict.message}` });

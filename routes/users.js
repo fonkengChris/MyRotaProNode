@@ -55,12 +55,17 @@ const keyWorkerRemovalError = (actor, target) => {
 // Get all users (admins see everyone; everyone else is scoped to their own home(s))
 router.get('/', async (req, res) => {
   try {
-    const { home_id, role, type, is_active } = req.query;
+    const { home_id, role, type, is_active, include_key_workers } = req.query;
     const filter = {};
 
-    // Validate home_id if provided
+    // Validate home_id if provided. With include_key_workers=true (rota staff pickers), key
+    // workers are listed for every home too, since they can work in all homes.
     if (home_id && home_id !== 'undefined' && home_id !== 'null') {
-      filter['homes.home_id'] = home_id;
+      if (include_key_workers === 'true') {
+        filter.$or = [{ 'homes.home_id': home_id }, { role: User.roleQueryValue('key_worker') }];
+      } else {
+        filter['homes.home_id'] = home_id;
+      }
     }
     // Match legacy role aliases too (e.g. home_manager rows count as key_worker).
     if (role) filter.role = User.roleQueryValue(role);

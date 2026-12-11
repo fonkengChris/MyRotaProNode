@@ -15,6 +15,15 @@ function isKeyWorkerShift(shift) {
   return !!shift && shift.rota === KEY_WORKER_ROTA;
 }
 
+/**
+ * Key workers may work in every home: they can be placed on (or select) shifts at any home,
+ * not only the homes on their profile. Their home *access* (what they can see/manage) is
+ * unchanged and still follows KeyWorkerAccessSettings / getUserHomeIds.
+ */
+function worksInAllHomes(user) {
+  return !!user && user.role === 'key_worker';
+}
+
 /** Mongo filter fragments; spread into a query (`{ ...STAFF_ROTA_FILTER, ... }`). */
 const STAFF_ROTA_FILTER = Object.freeze({ rota: { $ne: KEY_WORKER_ROTA } });
 const KEY_WORKER_ROTA_FILTER = Object.freeze({ rota: KEY_WORKER_ROTA });
@@ -23,6 +32,7 @@ module.exports = {
   KEY_WORKER_ROTA,
   STAFF_ROTA,
   isKeyWorkerShift,
+  worksInAllHomes,
   STAFF_ROTA_FILTER,
   KEY_WORKER_ROTA_FILTER
 };
