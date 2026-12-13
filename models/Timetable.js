@@ -311,6 +311,19 @@ timetableSchema.methods.archive = function() {
   return this;
 };
 
+// Undo archive: back to published if it was ever published, otherwise to the last
+// state its generation reached. The snapshot is then kept in step with the live rota again.
+timetableSchema.methods.unarchive = function() {
+  if (this.status !== 'archived') {
+    throw new Error('Only archived timetables can be unarchived');
+  }
+
+  if (this.published_at) this.status = 'published';
+  else if (this.generation_completed_at) this.status = 'generated';
+  else this.status = 'draft';
+  return this;
+};
+
 // Method to check if user can access timetable
 timetableSchema.methods.canUserAccess = function(user) {
   try {

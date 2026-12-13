@@ -8,7 +8,7 @@ const Rota = require('../models/Rota');
 const User = require('../models/User');
 const { requireRole, getUserHomeIds } = require('../middleware/auth');
 const { body, validationResult } = require('express-validator');
-const { buildTimetableSnapshot, applySnapshot, withLiveSnapshot } = require('../services/timetableSync');
+const { buildTimetableSnapshot, applySnapshot, withLiveSnapshot, syncTimetable } = require('../services/timetableSync');
 const { queueForAssignees } = require('../services/shiftChangeNotifications');
 const { publishDraftAssignments } = require('../services/draftPublishing');
 const { isLiveAssignment } = require('../utils/draftAssignments');
@@ -680,6 +680,35 @@ router.post('/:id/archive', [
   } catch (error) {
     console.error('Error archiving timetable:', error);
     res.status(400).json({ error: 'Failed to archive timetable' });
+  }
+});
+
+// Unarchive timetable (admin): restores published/generated status and re-syncs with the live rota
+router.post('/:id/unarchive', [
+  requireRole(['admin'])
+], async (req, res) => {
+  try {
+    const timetable = await Timetable.findById(req.params.id);
+
+    if (!timetable) {
+      return res.status(404).json({ error: 'Timetable not found' });
+    }
+    if (timetable.status !== 'archived') {
+      return res.status(400).json({ error: 'Only archived timetables can be unarchived' });
+    }
+
+    timetable.unarchive();
+    await timetable.save();
+
+    // Bring the stored snapshot up to date with shift edits made while it was archived.
+    await syncTimetable(timetable._id).catch(error =>
+      console.error(`Timetable ${timetable._id} re-sync after unarchive failed:`, error)
+    );
+
+    res.json(await Timetable.findById(timetable._id));
+  } catch (error) {
+    console.error('Error unarchiving timetable:', error);
+    res.status(500).json({ error: 'Failed to unarchive timetable' });
   }
 });
 

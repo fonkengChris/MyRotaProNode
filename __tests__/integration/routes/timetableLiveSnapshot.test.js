@@ -84,4 +84,26 @@ describe('timetable view and PDF use live shift data', () => {
     const t = await withLiveSnapshot(await Timetable.findById(timetable._id));
     expect(t.weekly_rotas[0].shifts[0].end_time).toBe('20:00');
   });
+
+  it('unarchive restores the status and picks up edits made while archived', async () => {
+    const { admin, worker, shift, timetable } = await seed('archived');
+    await Timetable.collection.updateOne({ _id: timetable._id }, { $set: { published_at: new Date() } });
+    await Shift.collection.updateOne({ _id: shift._id }, { $set: { end_time: '18:00' } });
+
+    const auth = getAuthHeader(admin);
+    const res = await request(app).post(`/api/timetables/${timetable._id}/unarchive`).set('Authorization', auth).expect(200);
+    expect(res.body.status).toBe('published');
+    expect(res.body.weekly_rotas[0].shifts[0].end_time).toBe('18:00');
+
+    // Only archived timetables can be unarchived, and only by admins.
+    await request(app).post(`/api/timetables/${timetable._id}/unarchive`).set('Authorization', auth).expect(400);
+    await request(app).post(`/api/timetables/${timetable._id}/unarchive`).set('Authorization', getAuthHeader(worker)).expect(403);
+  });
+
+  it('unarchive of a never-published timetable returns it to generated', async () => {
+    const { admin, timetable } = await seed('archived');
+    const res = await request(app).post(`/api/timetables/${timetable._id}/unarchive`)
+      .set('Authorization', getAuthHeader(admin)).expect(200);
+    expect(res.body.status).toBe('generated');
+  });
 });
