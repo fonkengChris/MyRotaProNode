@@ -25,6 +25,11 @@ const {
 } = require('../utils/oneToOne');
 const { createPayrollPdf, safeFilePart } = require('../utils/payrollPdf');
 const { isLiveAssignment } = require('../utils/draftAssignments');
+const {
+  HOLIDAY_PAY_MULTIPLIER,
+  holidayPaidHours,
+  holidayOvertimeHours,
+} = require('../utils/holidayPay');
 
 // Unpublished (draft) rota assignments are not work anyone has been given, so payroll drops them.
 function withoutDraftAssignments(shifts) {
@@ -145,6 +150,10 @@ function createEmptyPayrollRow({ uid, name, role, hourlyRate }) {
     // Paid hours from 1-to-1 shifts beyond the staff member's background shifts
     // (already included in day_hours; reported separately for visibility).
     one_to_one_hours: 0,
+    // Paid hours (already in day/night hours) worked on Christmas Day / New Year's Day,
+    // and the extra pay they earn on top of the normal rate (see utils/holidayPay).
+    holiday_hours: 0,
+    holiday_premium: 0,
     // Manual admin corrections (final payroll only). Their hours/nights/days are
     // already folded into the fields above; adjustment_amount is the flat GBP part.
     adjustment_amount: 0,
@@ -349,10 +358,15 @@ async function addOneToOneHours({
 
       const overtimeMinutes = approvedOvertime.get(`${shift._id.toString()}:${uid}`) || 0;
       const breakDeduction = computeBreakDeduction(extra.hours, breakPolicy);
-      const paid = Math.max(0, extra.hours - breakDeduction) + overtimeMinutes / 60;
+      const paidBeforeOvertime = Math.max(0, extra.hours - breakDeduction);
+      const paid = paidBeforeOvertime + overtimeMinutes / 60;
       if (paid <= 0 && !needsReview) continue;
 
       const row = ensureRow(staff);
+      const rostered = shiftWindow(shift);
+      row.holiday_hours +=
+        holidayPaidHours(extra.intervals, paidBeforeOvertime) +
+        holidayOvertimeHours(rostered && rostered.endMs, overtimeMinutes);
       row.break_deductions += breakDeduction;
       if (needsReview) row.needs_review += 1;
       row.day_hours += paid;
@@ -407,6 +421,8 @@ async function buildPayrollRecords({
           total_leave_pay: 0,
           total_gross_pay: 0,
           total_one_to_one_hours: 0,
+          total_holiday_hours: 0,
+          total_holiday_premium: 0,
         },
       };
     }
@@ -493,6 +509,7 @@ async function buildPayrollRecords({
       // arriving 30+ min late deducts the late time. A missing clock-OUT falls back
       // to rostered hours and flags the row for manager review.
       let br = rosteredBr;
+      let window = shiftWindow(shift);
       let needsReview = false;
       if (!isDraft) {
         if (!assignment.clock_in_time) {
@@ -502,6 +519,7 @@ async function buildPayrollRecords({
         const wb = workedHourBreakdown(shift, assignment);
         if (wb != null) {
           br = wb;
+          window = effectiveWorkedWindow(shift, assignment) || window;
         } else {
           needsReview = true;
         }
@@ -513,9 +531,16 @@ async function buildPayrollRecords({
       const overtimeHours = overtimeMinutes / 60;
 
       const breakDeduction = computeBreakDeduction(br.paid_work_hours, breakPolicy);
-      const paidAfterBreak = Math.max(0, br.paid_work_hours - breakDeduction) + overtimeHours;
+      const paidBeforeOvertime = Math.max(0, br.paid_work_hours - breakDeduction);
+      const paidAfterBreak = paidBeforeOvertime + overtimeHours;
 
       const row = ensureRow(staff);
+      // Christmas Day / New Year's Day hours: the paid (non-sleep) part of the worked
+      // window on those days, with breaks taken proportionally, plus holiday overtime.
+      const rosteredWindow = shiftWindow(shift);
+      row.holiday_hours +=
+        holidayPaidHours([paidPortion(shift, window)], paidBeforeOvertime) +
+        holidayOvertimeHours(rosteredWindow && rosteredWindow.endMs, overtimeMinutes);
       row.break_deductions += breakDeduction;
       if (needsReview) row.needs_review += 1;
 
@@ -596,8 +621,14 @@ async function buildPayrollRecords({
       row.leave_days = Math.max(0, row.leave_days);
       row.leave_pay = Math.max(0, row.leave_pay);
       row.paid_hours = row.day_hours + row.night_hours;
+      row.holiday_hours = Math.min(row.holiday_hours, row.paid_hours);
+      row.holiday_premium = row.holiday_hours * row.hourly_rate * (HOLIDAY_PAY_MULTIPLIER - 1);
       row.gross_pay =
-        row.paid_hours * row.hourly_rate + row.sleep_in_pay + row.leave_pay + row.adjustment_amount;
+        row.paid_hours * row.hourly_rate +
+        row.holiday_premium +
+        row.sleep_in_pay +
+        row.leave_pay +
+        row.adjustment_amount;
 
       return {
         ...row,
@@ -606,6 +637,8 @@ async function buildPayrollRecords({
         paid_hours: Number(row.paid_hours.toFixed(2)),
         break_deductions: Number(row.break_deductions.toFixed(2)),
         one_to_one_hours: Number(row.one_to_one_hours.toFixed(2)),
+        holiday_hours: Number(row.holiday_hours.toFixed(2)),
+        holiday_premium: Number(row.holiday_premium.toFixed(2)),
         sleep_in_pay: Number(row.sleep_in_pay.toFixed(2)),
         leave_days: row.leave_days,
         leave_pay: Number(row.leave_pay.toFixed(2)),
@@ -626,6 +659,8 @@ async function buildPayrollRecords({
       acc.total_gross_pay += row.gross_pay || 0;
       acc.total_needs_review += row.needs_review || 0;
       acc.total_one_to_one_hours += row.one_to_one_hours || 0;
+      acc.total_holiday_hours += row.holiday_hours || 0;
+      acc.total_holiday_premium += row.holiday_premium || 0;
       acc.total_adjustment_amount += row.adjustment_amount || 0;
       acc.total_adjustments += row.adjustments.length;
       return acc;
@@ -640,6 +675,8 @@ async function buildPayrollRecords({
       total_gross_pay: 0,
       total_needs_review: 0,
       total_one_to_one_hours: 0,
+      total_holiday_hours: 0,
+      total_holiday_premium: 0,
       total_adjustment_amount: 0,
       total_adjustments: 0,
     }
@@ -657,6 +694,8 @@ async function buildPayrollRecords({
       total_gross_pay: Number(totals.total_gross_pay.toFixed(2)),
       total_needs_review: totals.total_needs_review,
       total_one_to_one_hours: Number(totals.total_one_to_one_hours.toFixed(2)),
+      total_holiday_hours: Number(totals.total_holiday_hours.toFixed(2)),
+      total_holiday_premium: Number(totals.total_holiday_premium.toFixed(2)),
       total_adjustment_amount: Number(totals.total_adjustment_amount.toFixed(2)),
       total_adjustments: totals.total_adjustments,
     },

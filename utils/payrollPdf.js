@@ -100,9 +100,10 @@ function createPayrollPdf({
   const pageH = doc.page.height;
   const margin = 36;
   const tableStartX = margin;
-  const colWidths = [120, 72, 58, 54, 54, 50, 56, 68, 68, 62, 66];
+  const colWidths = [104, 64, 54, 50, 52, 46, 60, 52, 64, 64, 58, 66];
   // "1:1 Hrs" is the part of Day Hrs that came from 1-to-1 shifts outside background time.
-  const headers = ['Name', 'Role', 'Rate/hr', 'Day Hrs', 'Night Hrs', '1:1 Hrs', 'Sleep Nights', 'Sleep-in Pay', 'Leave Pay', 'Adjust.', 'Gross'];
+  // "Holiday 2x" is the extra pay for Christmas Day / New Year's Day hours (double time).
+  const headers = ['Name', 'Role', 'Rate/hr', 'Day Hrs', 'Night Hrs', '1:1 Hrs', 'Holiday 2x', 'Sleep Nights', 'Sleep-in Pay', 'Leave Pay', 'Adjust.', 'Gross'];
 
   const title = isDraft
     ? 'Payroll Report — DRAFT (estimated from rostered hours)'
@@ -124,6 +125,8 @@ function createPayrollPdf({
     y = doc.y + 2;
   }
   doc.text(`Leave pay: 7.5 paid hours per approved leave day`, margin, y);
+  y = doc.y + 2;
+  doc.text(`Holiday pay: hours worked on Christmas Day and New Year's Day are paid at double time`, margin, y);
   y = doc.y + 2;
 
   if (!isDraft) {
@@ -148,6 +151,8 @@ function createPayrollPdf({
   let totalDay = 0;
   let totalNight = 0;
   let totalOneToOne = 0;
+  let totalHolidayHours = 0;
+  let totalHolidayPremium = 0;
   let totalSleepNights = 0;
   let totalSleepInPay = 0;
   let totalLeavePay = 0;
@@ -165,6 +170,8 @@ function createPayrollPdf({
     totalDay += Number(record.day_hours || 0);
     totalNight += Number(record.night_hours || 0);
     totalOneToOne += Number(record.one_to_one_hours || 0);
+    totalHolidayHours += Number(record.holiday_hours || 0);
+    totalHolidayPremium += Number(record.holiday_premium || 0);
     totalSleepNights += Number(record.sleep_night_shifts || 0);
     totalSleepInPay += Number(record.sleep_in_pay || 0);
     totalLeavePay += Number(record.leave_pay || 0);
@@ -179,6 +186,7 @@ function createPayrollPdf({
       Number(record.day_hours || 0).toFixed(1),
       Number(record.night_hours || 0).toFixed(1),
       Number(record.one_to_one_hours || 0).toFixed(1),
+      Number(record.holiday_hours || 0) > 0 ? formatMoney(record.holiday_premium || 0) : '-',
       String(Number(record.sleep_night_shifts || 0)),
       formatMoney(record.sleep_in_pay || 0),
       formatMoney(record.leave_pay || 0),
@@ -202,6 +210,13 @@ function createPayrollPdf({
   doc.text(`Total day hours (paid): ${totalDay.toFixed(1)}`, margin, y);
   doc.text(`Total night hours (paid): ${totalNight.toFixed(1)}`, margin, doc.y + 2);
   doc.text(`Of which 1-to-1 hours (outside background shifts): ${totalOneToOne.toFixed(1)}`, margin, doc.y + 2);
+  if (totalHolidayHours > 0) {
+    doc.text(
+      `Holiday hours (Christmas / New Year's Day, double time): ${totalHolidayHours.toFixed(1)} — extra pay ${formatMoney(totalHolidayPremium)}`,
+      margin,
+      doc.y + 2
+    );
+  }
   doc.text(`Total sleep nights: ${totalSleepNights}`, margin, doc.y + 2);
   doc.text(`Total sleep-in pay: ${formatMoney(totalSleepInPay)}`, margin, doc.y + 2);
   doc.text(`Total leave pay: ${formatMoney(totalLeavePay)}`, margin, doc.y + 2);
