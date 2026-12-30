@@ -209,12 +209,17 @@ function drawCellText(doc, text, x, y, w, h, { bold = false, size = 8 } = {}) {
 }
 
 /**
- * Build a PDF document for one home’s shifts across all snapshot weeks.
+ * Build a PDF document for one home’s shifts across all snapshot weeks,
+ * or just one week when options.weekNumber is given (printable per week).
  * Landscape grid: rows = shift times, columns = days (see sample layout).
  */
 function createTimetableHomePdf(timetable, homeMongoId, options = {}) {
   const homeName = options.homeName || 'Home';
   const homeIdString = homeIdStr(homeMongoId);
+  const allWeeks = Array.isArray(timetable.weekly_rotas) ? timetable.weekly_rotas : [];
+  const weekNumber = options.weekNumber != null ? Number(options.weekNumber) : null;
+  const weeks = weekNumber != null ? allWeeks.filter((w) => Number(w.week_number) === weekNumber) : allWeeks;
+  const singleWeek = weekNumber != null ? weeks[0] : null;
   const doc = new PDFDocument({
     margin: 36,
     size: 'A4',
@@ -235,7 +240,14 @@ function createTimetableHomePdf(timetable, homeMongoId, options = {}) {
   doc.font('Helvetica').fontSize(9).fillColor('#333333');
   doc.text(`Home: ${homeName}`, margin, cursorY);
   cursorY = doc.y + 2;
-  doc.text(`Period: ${formatYmd(timetable.start_date)} – ${formatYmd(timetable.end_date)}`, margin, cursorY);
+  if (singleWeek) {
+    const days = weekDayDatesForSnapshotWeek(singleWeek);
+    const from = days.length ? days[0].ymd : formatYmd(singleWeek.week_start_date);
+    const to = days.length ? days[days.length - 1].ymd : formatYmd(singleWeek.week_end_date);
+    doc.text(`Week ${singleWeek.week_number} of ${allWeeks.length}: ${from} – ${to}`, margin, cursorY);
+  } else {
+    doc.text(`Period: ${formatYmd(timetable.start_date)} – ${formatYmd(timetable.end_date)}`, margin, cursorY);
+  }
   cursorY = doc.y + 2;
   if (timetable.published_at) {
     doc.text(`Published: ${formatYmd(timetable.published_at)}`, margin, cursorY);
@@ -245,7 +257,6 @@ function createTimetableHomePdf(timetable, homeMongoId, options = {}) {
   cursorY = doc.y + 14;
   doc.fillColor('#000000');
 
-  const weeks = Array.isArray(timetable.weekly_rotas) ? timetable.weekly_rotas : [];
   let hadAnyShifts = false;
 
   const innerW = pageW - 2 * margin;
@@ -321,7 +332,8 @@ function createTimetableHomePdf(timetable, homeMongoId, options = {}) {
   }
 
   if (!hadAnyShifts) {
-    doc.font('Helvetica').fontSize(11).text('No shifts recorded for this home in this timetable.', margin, cursorY);
+    const scope = singleWeek ? 'this week' : 'this timetable';
+    doc.font('Helvetica').fontSize(11).text(`No shifts recorded for this home in ${scope}.`, margin, cursorY);
   }
 
   return doc;
@@ -337,6 +349,7 @@ function safeFilePart(s) {
 
 module.exports = {
   createTimetableHomePdf,
+  formatYmd,
   homeIdStr,
   safeFilePart
 };

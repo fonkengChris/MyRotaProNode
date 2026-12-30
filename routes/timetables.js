@@ -12,7 +12,7 @@ const { buildTimetableSnapshot, applySnapshot, withLiveSnapshot, syncTimetable }
 const { queueForAssignees } = require('../services/shiftChangeNotifications');
 const { publishDraftAssignments } = require('../services/draftPublishing');
 const { isLiveAssignment } = require('../utils/draftAssignments');
-const { createTimetableHomePdf, homeIdStr, safeFilePart } = require('../utils/timetablePdf');
+const { createTimetableHomePdf, homeIdStr, safeFilePart, formatYmd } = require('../utils/timetablePdf');
 const { createOutreachTimetablePdf, mondayOf, addDaysYmd } = require('../utils/outreachTimetablePdf');
 const Home = require('../models/Home');
 const ServiceUser = require('../models/ServiceUser');
@@ -850,8 +850,22 @@ router.get('/:id/homes/:homeId/pdf', async (req, res) => {
       }
     }
 
-    const doc = createTimetableHomePdf(timetable, homeId, { homeName });
-    const filename = `${safeFilePart(timetable.name)}_${safeFilePart(homeName)}.pdf`;
+    // Optional ?week=N prints a single week so each week can be printed separately.
+    let weekNumber = null;
+    let weekSuffix = '';
+    if (req.query.week != null && req.query.week !== '') {
+      weekNumber = parseInt(req.query.week, 10);
+      const week = Number.isInteger(weekNumber)
+        ? (timetable.weekly_rotas || []).find((w) => Number(w.week_number) === weekNumber)
+        : null;
+      if (!week) {
+        return res.status(400).json({ error: 'That week is not part of this timetable' });
+      }
+      weekSuffix = `_Week${weekNumber}_${formatYmd(week.week_start_date)}`;
+    }
+
+    const doc = createTimetableHomePdf(timetable, homeId, { homeName, weekNumber });
+    const filename = `${safeFilePart(timetable.name)}_${safeFilePart(homeName)}${weekSuffix}.pdf`;
 
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
