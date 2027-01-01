@@ -137,6 +137,26 @@ const shiftSchema = new mongoose.Schema({
       enum: ['not_started', 'clocked_in', 'clocked_out', 'missed'],
       default: 'not_started'
     },
+    // Set when an admin (or a key worker with clock_for_others) started or ended the shift
+    // for the staff member, with the time they entered and why. Null = staff did it.
+    clock_in_recorded_by: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null
+    },
+    clock_in_recorded_reason: {
+      type: String,
+      default: null
+    },
+    clock_out_recorded_by: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null
+    },
+    clock_out_recorded_reason: {
+      type: String,
+      default: null
+    },
     // Idempotency stamps for the attendance scheduler (see services/attendanceScheduler.js)
     // Upcoming-shift reminder (PRE_SHIFT_REMINDER_MINUTES before start). Cleared when the
     // shift's date/start time/home changes so the staff member is reminded of the new details.

@@ -10,7 +10,7 @@ const Shift = require('../models/Shift');
 const ServiceUser = require('../models/ServiceUser');
 const User = require('../models/User');
 const SolverSettings = require('../models/SolverSettings');
-const { notifyAdminsHoursCapRequested } = require('../services/attendanceNotifications');
+const { notifyAdminsHoursCapRequested, notifyStaffClockRecorded } = require('../services/attendanceNotifications');
 const {
   queueShiftChanges,
   queueForAssignees,
@@ -23,6 +23,7 @@ const {
   EARLY_CLOCK_IN_MINUTES,
   OVERTIME_ELIGIBLE_MINUTES,
   LATE_ARRIVAL_MINUTES,
+  APP_TIMEZONE,
 } = require('../utils/shiftTime');
 const {
   isOneToOne,
@@ -51,18 +52,68 @@ function wantsDrafts(req) {
 
 // Resolve the target staff member for a clock action: support workers may only act on
 // themselves; managers/admins/senior staff may pass a user_id to act on someone's behalf.
+// Who may start or end a shift for someone else: admins always, and key workers whose
+// access has clock_for_others on (see KeyWorkerAccessSettings). Nobody else.
+function canClockForOthers(user) {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  const access = user.role === 'key_worker' && user.$locals && user.$locals.keyWorkerAccess;
+  return !!access && access.clock_for_others === 'visible';
+}
+
+// Whether clock_for_others reaches this home: admins and all-homes key workers reach every
+// home; own-homes key workers reach getUserHomeIds.
+function clockScopeReaches(user, homeId) {
+  if (user.role === 'admin') return true;
+  if (user.$locals.keyWorkerAccess.home_scope === 'all') return true;
+  return !!homeId && getUserHomeIds(user).includes(String(homeId._id || homeId));
+}
+
+const guardClockForOthers = (req, res, next) =>
+  canClockForOthers(req.user)
+    ? next()
+    : res.status(403).json({ error: 'Your access level does not allow this. Please ask an admin.' });
+
+// Whose attendance a clock-in/out call changes. Acting for someone else (body.user_id) needs
+// canClockForOthers, a reason, and takes an optional `time` (defaults to now, never future).
 function resolveClockTarget(req) {
   const currentUser = req.user;
-  const allowedRoles = ['admin', 'key_worker', 'senior_staff'];
-  const requestedId = req.body && req.body.user_id ? String(req.body.user_id) : null;
+  const body = req.body || {};
+  const requestedId = body.user_id ? String(body.user_id) : null;
 
-  if (requestedId && requestedId !== currentUser._id.toString()) {
-    if (!allowedRoles.includes(currentUser.role)) {
-      return { error: 'Insufficient permissions. You can only clock in/out for yourself.' };
-    }
-    return { userId: requestedId };
+  if (!requestedId || requestedId === currentUser._id.toString()) {
+    return { userId: currentUser._id.toString(), onBehalf: false };
   }
-  return { userId: currentUser._id.toString() };
+  if (!canClockForOthers(currentUser)) {
+    return { status: 403, error: 'Insufficient permissions. You can only clock in/out for yourself.' };
+  }
+
+  const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+  if (!reason) {
+    return { status: 400, error: 'Please give a reason for starting or ending this shift for them' };
+  }
+  if (reason.length > 500) {
+    return { status: 400, error: 'Reason cannot exceed 500 characters' };
+  }
+
+  const time = body.time ? new Date(body.time) : new Date();
+  if (Number.isNaN(time.getTime())) {
+    return { status: 400, error: 'Invalid time' };
+  }
+  // A minute of slack for clock drift between the browser and the server.
+  if (time.getTime() > Date.now() + 60000) {
+    return { status: 400, error: 'The time cannot be in the future' };
+  }
+  return { userId: requestedId, onBehalf: true, time, reason };
+}
+
+// Tell the staff member someone else recorded their start/end. Never fails the request.
+function notifyClockRecorded(shift, target, recorder, action) {
+  Shift.populate(shift.toObject(), { path: 'home_id', select: 'name' })
+    .then((populated) =>
+      notifyStaffClockRecorded(populated, target.userId, recorder, action, target.time, target.reason)
+    )
+    .catch((error) => console.error('Failed to notify staff of recorded clock time:', error.message));
 }
 
 const OUT_OF_SCOPE = { error: 'Access denied. You can only manage shifts for your own home.' };
@@ -197,20 +248,34 @@ router.get('/available', requireAccess('shift_selection', 'visible'), async (req
   }
 });
 
-// Get clock-in / clock-out logs across all staff (admin analysis page).
+// Get clock-in / clock-out logs across all staff (Clock-In Analysis page).
 // Flattens each assigned staff member's attendance into one log row per shift.
+// Admins, and key workers with clock_for_others (limited to their home scope).
+// view=today: shifts dated today plus last night's shifts still running; dates are ignored.
 router.get(
   '/attendance/logs',
-  requireRole(['admin']),
+  requireRole(['admin', 'key_worker']),
+  guardClockForOthers,
   async (req, res) => {
     try {
-      const { home_id, start_date, end_date, status } = req.query;
+      const { home_id, start_date, end_date, status, view } = req.query;
+      const todayView = view === 'today';
       const filter = { is_active: true };
 
-      if (home_id && home_id !== 'undefined' && home_id !== 'null') {
-        filter.home_id = home_id;
+      const requestedHome = home_id && home_id !== 'undefined' && home_id !== 'null' ? String(home_id) : null;
+      if (req.user.role === 'key_worker' && req.user.$locals.keyWorkerAccess.home_scope !== 'all') {
+        const own = getUserHomeIds(req.user);
+        filter.home_id = { $in: requestedHome ? own.filter((id) => id === requestedHome) : own };
+      } else if (requestedHome) {
+        filter.home_id = requestedHome;
       }
-      if (start_date || end_date) {
+
+      const now = new Date();
+      const today = moment.tz(now, APP_TIMEZONE).format('YYYY-MM-DD');
+      const yesterday = moment.tz(now, APP_TIMEZONE).subtract(1, 'day').format('YYYY-MM-DD');
+      if (todayView) {
+        filter.date = { $gte: yesterday, $lte: today };
+      } else if (start_date || end_date) {
         filter.date = {};
         if (start_date) filter.date.$gte = start_date;
         if (end_date) filter.date.$lte = end_date;
@@ -220,12 +285,16 @@ router.get(
         .populate('home_id', 'name')
         .populate('service_id', 'name')
         .populate('assigned_staff.user_id', 'name email role')
+        .populate('assigned_staff.clock_in_recorded_by', 'name')
+        .populate('assigned_staff.clock_out_recorded_by', 'name')
         .sort({ date: -1, start_time: -1 });
 
       const logs = [];
       for (const shift of shifts) {
         const scheduledStart = shiftStartDate(shift);
         const scheduledEnd = shiftEndDate(shift);
+        // Yesterday's shifts only count in the today view while they're still running.
+        if (todayView && shift.date !== today && scheduledEnd <= now) continue;
 
         for (const a of shift.assigned_staff || []) {
           if (a.status === 'declined' || isDraftAssignment(a)) continue;
@@ -255,10 +324,15 @@ router.get(
           );
 
           const user = a.user_id && typeof a.user_id === 'object' ? a.user_id : null;
+          const userId = user ? user._id : a.user_id;
+          const recorderName = (r) => (r && typeof r === 'object' && r.name ? r.name : null);
+          // Only the today view offers Start/End, so only it needs to know which rows can't.
+          const coveredByBackground =
+            todayView && isOneToOne(shift) && userId ? await isCoveredByBackground(shift, userId) : false;
 
           logs.push({
             shift_id: shift._id,
-            user_id: user ? user._id : a.user_id,
+            user_id: userId,
             user_name: user ? user.name : 'Unknown',
             user_email: user ? user.email : null,
             user_role: user ? user.role : null,
@@ -282,9 +356,18 @@ router.get(
             minutes_late: minutesLate,
             minutes_over: minutesOver,
             is_late: minutesLate >= LATE_ARRIVAL_MINUTES,
+            awaiting_approval: Shift.isAwaitingApproval(a),
+            covered_by_background: coveredByBackground,
+            clock_in_recorded_by: recorderName(a.clock_in_recorded_by),
+            clock_in_recorded_reason: a.clock_in_recorded_reason || null,
+            clock_out_recorded_by: recorderName(a.clock_out_recorded_by),
+            clock_out_recorded_reason: a.clock_out_recorded_reason || null,
           });
         }
       }
+
+      // The today view reads as a running order: earliest start first.
+      if (todayView) logs.sort((x, y) => x.scheduled_start.localeCompare(y.scheduled_start));
 
       // Summary counts for the dashboard cards.
       const summary = {
@@ -1342,12 +1425,15 @@ router.post('/:id/clock-in', async (req, res) => {
   try {
     const target = resolveClockTarget(req);
     if (target.error) {
-      return res.status(403).json({ error: target.error });
+      return res.status(target.status || 403).json({ error: target.error });
     }
 
     const shift = await Shift.findById(req.params.id);
     if (!shift) {
       return res.status(404).json({ error: 'Shift not found' });
+    }
+    if (target.onBehalf && !clockScopeReaches(req.user, shift.home_id)) {
+      return res.status(403).json(OUT_OF_SCOPE);
     }
 
     const assignment = shift.assigned_staff.find(
@@ -1381,29 +1467,38 @@ router.post('/:id/clock-in', async (req, res) => {
       });
     }
 
-    // Time-window gate: from EARLY_CLOCK_IN_MINUTES before start up to scheduled end.
-    const now = new Date();
+    // Time-window gate: from EARLY_CLOCK_IN_MINUTES before start up to scheduled end. When
+    // someone starts the shift for the staff member, the time they entered is checked instead,
+    // so a shift can be started after it ended (e.g. the staff member's phone died).
+    const at = target.onBehalf ? target.time : new Date();
     const start = shiftStartDate(shift);
     const end = shiftEndDate(shift);
     const windowOpen = new Date(start.getTime() - EARLY_CLOCK_IN_MINUTES * 60000);
-    if (now < windowOpen) {
+    if (at < windowOpen) {
       return res.status(400).json({
-        error: 'Too early to clock in',
+        error: target.onBehalf
+          ? `The start time must be no earlier than ${EARLY_CLOCK_IN_MINUTES} minutes before the shift starts`
+          : 'Too early to clock in',
         message: `Clock-in opens at ${windowOpen.toISOString()}`
       });
     }
-    if (now > end) {
+    if (at > end) {
       return res.status(400).json({
-        error: 'Shift has already ended',
+        error: target.onBehalf ? 'The start time must be before the shift ends' : 'Shift has already ended',
         message: 'Clock-in is no longer available for this shift.'
       });
     }
 
-    assignment.clock_in_time = now;
+    assignment.clock_in_time = at;
     assignment.attendance_status = 'clocked_in';
+    if (target.onBehalf) {
+      assignment.clock_in_recorded_by = req.user._id;
+      assignment.clock_in_recorded_reason = target.reason;
+    }
     await shift.save();
 
     res.json(shift);
+    if (target.onBehalf) notifyClockRecorded(shift, target, req.user, 'start');
   } catch (error) {
     console.error('Error clocking in:', error);
     if (error.name === 'CastError') {
@@ -1418,12 +1513,15 @@ router.post('/:id/clock-out', async (req, res) => {
   try {
     const target = resolveClockTarget(req);
     if (target.error) {
-      return res.status(403).json({ error: target.error });
+      return res.status(target.status || 403).json({ error: target.error });
     }
 
     const shift = await Shift.findById(req.params.id);
     if (!shift) {
       return res.status(404).json({ error: 'Shift not found' });
+    }
+    if (target.onBehalf && !clockScopeReaches(req.user, shift.home_id)) {
+      return res.status(403).json(OUT_OF_SCOPE);
     }
 
     const assignment = shift.assigned_staff.find(
@@ -1437,24 +1535,33 @@ router.post('/:id/clock-out', async (req, res) => {
     }
 
     if (!assignment.clock_in_time) {
-      return res.status(400).json({ error: 'You must clock in before clocking out' });
+      return res.status(400).json({
+        error: target.onBehalf ? 'Start the shift before ending it' : 'You must clock in before clocking out'
+      });
     }
     if (assignment.clock_out_time) {
       return res.status(400).json({ error: 'Already clocked out of this shift' });
     }
 
-    const now = new Date();
-    if (now <= assignment.clock_in_time) {
-      return res.status(400).json({ error: 'Clock-out time must be after clock-in time' });
+    const at = target.onBehalf ? target.time : new Date();
+    if (at <= assignment.clock_in_time) {
+      return res.status(400).json({
+        error: target.onBehalf ? 'The end time must be after the start time' : 'Clock-out time must be after clock-in time'
+      });
     }
 
-    assignment.clock_out_time = now;
+    assignment.clock_out_time = at;
     assignment.attendance_status = 'clocked_out';
+    if (target.onBehalf) {
+      assignment.clock_out_recorded_by = req.user._id;
+      assignment.clock_out_recorded_reason = target.reason;
+    }
     await shift.save();
+    if (target.onBehalf) notifyClockRecorded(shift, target, req.user, 'end');
 
     // Flag overtime eligibility if clocked out well past scheduled end.
     const scheduledEnd = shiftEndDate(shift);
-    const extraMinutes = Math.round((now.getTime() - scheduledEnd.getTime()) / 60000);
+    const extraMinutes = Math.round((at.getTime() - scheduledEnd.getTime()) / 60000);
     const overtimeEligible = extraMinutes > OVERTIME_ELIGIBLE_MINUTES;
 
     res.json({

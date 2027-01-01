@@ -133,7 +133,7 @@ describe('Full-time weekly cap (48 paid hours after breaks, admin only above it)
       expect(blocked.body.pending_approval).toBe(true);
       // A manager clocking them in is blocked too.
       await request(app).post(`/api/shifts/${over._id}/clock-in`)
-        .set('Authorization', getAuthHeader(admin._id)).send({ user_id: worker._id.toString() }).expect(409);
+        .set('Authorization', getAuthHeader(admin._id)).send({ user_id: worker._id.toString(), reason: 'Phone died' }).expect(409);
 
       await request(app).post(`/api/shifts/${over._id}/hours-cap-exception/${worker._id}/confirm`)
         .set('Authorization', getAuthHeader(admin._id)).expect(200);

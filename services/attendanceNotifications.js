@@ -204,8 +204,30 @@ async function notifyAdminsHoursCapRequested(shift, staffUser, projectedHours, c
   });
 }
 
+/**
+ * Tell a staff member that someone else started or ended their shift for them, with the
+ * time recorded and the reason, so a wrong entry gets noticed.
+ * @param {'start'|'end'} action
+ */
+async function notifyStaffClockRecorded(shift, staffUserId, recorder, action, time, reason) {
+  if (!staffUserId || !recorder) return;
+  const label = homeLabel(shift);
+  const at = moment.tz(time, APP_TIMEZONE).format('HH:mm [on] ddd D MMM');
+  const verb = action === 'start' ? 'started' : 'ended';
+  const body = `${recorder.name} ${verb} your ${shift.start_time}–${shift.end_time} shift at ${label} (${shift.date}), recorded at ${at}. Reason: ${reason}. If this is wrong, please tell an admin.`;
+
+  await safeSendMessage(recorder._id, staffUserId, body);
+  await sendPushToUser(staffUserId, {
+    title: `Shift ${verb} by ${recorder.name}`,
+    body,
+    url: '/my-schedule',
+    tag: `clock-recorded-${shift._id}-${action}`,
+  });
+}
+
 module.exports = {
   safeSendMessage,
+  notifyStaffClockRecorded,
   notifyAdminsHoursCapRequested,
   notifyUpcomingShift,
   notifyLateStaff,

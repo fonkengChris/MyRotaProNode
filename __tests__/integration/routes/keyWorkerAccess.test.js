@@ -54,6 +54,7 @@ describe('key worker access', () => {
         shift_selection: 'hidden',
         shift_swaps: 'hidden',
         my_hours: 'hidden',
+        clock_for_others: 'hidden',
         service_users: 'all',
         home_scope: 'all',
       });
