@@ -20,6 +20,12 @@ const messageSchema = new mongoose.Schema(
       trim: true,
       maxlength: [8000, 'Message is too long'],
     },
+    // Optional in-app link shown under the body as a button (system notifications only,
+    // e.g. "Open shift on rota" on a shift held for review). url is an app path.
+    link: {
+      url: { type: String, trim: true, maxlength: 500 },
+      label: { type: String, trim: true, maxlength: 80 },
+    },
     read_at: {
       type: Date,
       default: null,

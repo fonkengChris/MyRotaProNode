@@ -10,7 +10,7 @@ const Shift = require('../models/Shift');
 const ServiceUser = require('../models/ServiceUser');
 const User = require('../models/User');
 const SolverSettings = require('../models/SolverSettings');
-const { notifyAdminsHoursCapRequested, notifyStaffClockRecorded } = require('../services/attendanceNotifications');
+const { notifyAdminsShiftReview, notifyStaffClockRecorded } = require('../services/attendanceNotifications');
 const {
   queueShiftChanges,
   queueForAssignees,
@@ -924,10 +924,13 @@ router.post('/:id/assign', async (req, res) => {
     });
     await shift.save();
 
-    if (capExceptionStatus === 'pending') {
+    const capPending = capExceptionStatus === 'pending';
+    if (capPending || restExceptionPending) {
       const staffUser = await User.findById(user_id).select('name email role');
-      notifyAdminsHoursCapRequested(shift, staffUser, capExceptionHours, capPolicy.fulltime_hours)
-        .catch((error) => console.error('Failed to notify admins of hours-cap request:', error));
+      notifyAdminsShiftReview(shift, staffUser, {
+        cap: capPending ? { projectedHours: capExceptionHours, capHours: capPolicy.fulltime_hours } : null,
+        rest: restExceptionPending,
+      }).catch((error) => console.error('Failed to notify admins of shift held for review:', error));
     }
     if (!draft) queueShiftChanges(currentUser._id, [{ userId: user_id, shift, kind: 'assigned' }]);
 

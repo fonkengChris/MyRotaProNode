@@ -46,6 +46,7 @@ function serializeMessage(doc) {
     from_user_id: String(o.from_user_id),
     to_user_id: String(o.to_user_id),
     body: deleted ? '' : o.body,
+    link: !deleted && o.link && o.link.url ? { url: o.link.url, label: o.link.label || 'Open' } : null,
     read_at: toIso(o.read_at),
     created_at: toIso(o.created_at),
     edited_at: deleted ? null : toIso(o.edited_at),

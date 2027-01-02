@@ -37,10 +37,10 @@ async function getManagementRecipients(homeId) {
   }).select('name email role');
 }
 
-async function safeSendMessage(fromId, toId, body) {
+async function safeSendMessage(fromId, toId, body, link) {
   if (!fromId || !toId) return;
   try {
-    await Message.create({ from_user_id: fromId, to_user_id: toId, body });
+    await Message.create({ from_user_id: fromId, to_user_id: toId, body, ...(link ? { link } : {}) });
   } catch (error) {
     console.error('[attendanceNotifications] Failed to create in-app message:', error.message);
   }
@@ -151,14 +151,24 @@ async function getAdminRecipients() {
   return User.find({ is_active: true, role: 'admin' }).select('name email role');
 }
 
-// Message + push every admin (skipping the staff member themselves).
-async function notifyAdmins(staffUser, body, push) {
+// Message + push every admin (skipping the staff member themselves). With a link, the
+// message shows it as a button and tapping the push opens it.
+async function notifyAdmins(staffUser, body, push, link) {
   const admins = await getAdminRecipients();
   for (const admin of admins) {
     if (staffUser && admin._id.toString() === staffUser._id.toString()) continue;
-    await safeSendMessage(staffUser && staffUser._id, admin._id, body);
-    await sendPushToUser(admin._id, { url: '/dashboard', ...push });
+    await safeSendMessage(staffUser && staffUser._id, admin._id, body, link);
+    await sendPushToUser(admin._id, { url: (link && link.url) || '/dashboard', ...push });
   }
+}
+
+/** Rota deep link that opens the shift's home and week and highlights the shift. */
+function rotaShiftUrl(shift) {
+  const weekStart = moment(shift.date, 'YYYY-MM-DD').isoWeekday(1).format('YYYY-MM-DD');
+  const h = shift.home_id;
+  const homeId = h && typeof h === 'object' && h._id ? h._id : h;
+  const params = [homeId ? `home=${homeId}` : null, `shift=${shift._id}`].filter(Boolean).join('&');
+  return `/rota/${weekStart}?${params}`;
 }
 
 /**
@@ -190,18 +200,31 @@ async function notifyAdminsOvertimeRequested(shift, staffUser, minutes, reason) 
   });
 }
 
-/** Tell admins a staff member self-selected a shift that takes them over the weekly cap. */
-async function notifyAdminsHoursCapRequested(shift, staffUser, projectedHours, capHours) {
+/**
+ * Tell admins a staff member self-selected a shift that is held for review: it takes them
+ * over the weekly cap and/or leaves them short of the minimum rest. One notification covers
+ * both reasons, with a link to the shift on the rota so the admin can see it in context.
+ * @param {object} reasons - { cap: { projectedHours, capHours } | null, rest: boolean }
+ */
+async function notifyAdminsShiftReview(shift, staffUser, { cap = null, rest = false } = {}) {
+  if (!cap && !rest) return;
   const label = homeLabel(shift);
   const staffName = staffUser && staffUser.name ? staffUser.name : 'A staff member';
-  const hours = typeof projectedHours === 'number' ? `${projectedHours}h` : 'more than the limit';
-  const body = `${staffName} selected the ${shift.start_time}–${shift.end_time} shift at ${label} (${shift.date}), taking their week to ${hours} paid (limit ${capHours}h). The shift is held for them until you approve or remove it on the dashboard.`;
+  const issues = [];
+  if (cap) {
+    const hours = typeof cap.projectedHours === 'number' ? `${cap.projectedHours}h` : 'more than the limit';
+    issues.push(`takes their week to ${hours} paid (limit ${cap.capHours}h)`);
+  }
+  if (rest) issues.push('leaves them short of the minimum rest between shifts');
+  const body = `${staffName} selected the ${shift.start_time}–${shift.end_time} shift at ${label} (${shift.date}), which ${issues.join(' and ')}. The shift is held for them until you approve or remove it on the dashboard.`;
+  const title = cap && rest ? `Shift review — ${staffName}` : cap ? `Weekly hours approval — ${staffName}` : `Short rest review — ${staffName}`;
 
-  await notifyAdmins(staffUser, body, {
-    title: `Weekly hours approval — ${staffName}`,
+  await notifyAdmins(
+    staffUser,
     body,
-    tag: `hours-cap-${shift._id}-${staffUser ? staffUser._id : ''}`,
-  });
+    { title, body, tag: `shift-review-${shift._id}-${staffUser ? staffUser._id : ''}` },
+    { url: rotaShiftUrl(shift), label: 'Open shift on rota' }
+  );
 }
 
 /**
@@ -228,7 +251,8 @@ async function notifyStaffClockRecorded(shift, staffUserId, recorder, action, ti
 module.exports = {
   safeSendMessage,
   notifyStaffClockRecorded,
-  notifyAdminsHoursCapRequested,
+  notifyAdminsShiftReview,
+  rotaShiftUrl,
   notifyUpcomingShift,
   notifyLateStaff,
   notifyManagement,

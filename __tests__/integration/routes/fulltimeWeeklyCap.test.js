@@ -6,6 +6,7 @@ process.env.JWT_EXPIRES_IN = '7d';
 const request = require('supertest');
 const app = require('../../../server');
 const Shift = require('../../../models/Shift');
+const Message = require('../../../models/Message');
 const {
   createTestUser,
   createTestHome,
@@ -109,6 +110,27 @@ describe('Full-time weekly cap (48 paid hours after breaks, admin only above it)
         .set('Authorization', getAuthHeader(admin._id)).expect(200);
       expect(list.body).toHaveLength(1);
       expect(list.body[0].projected_weekly_hours).toBe(52);
+    });
+
+    test('admins get a message linking to the shift on the rota', async () => {
+      await assign(over, worker).expect(200);
+
+      // The notification is sent in the background after the response.
+      let message = null;
+      for (let i = 0; i < 40 && !message; i++) {
+        message = await Message.findOne({ from_user_id: worker._id, to_user_id: admin._id });
+        if (!message) await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(message).not.toBeNull();
+
+      const thread = await request(app).get(`/api/messages/thread/${worker._id}`)
+        .set('Authorization', getAuthHeader(admin._id)).expect(200);
+      const sent = (thread.body.messages || thread.body).find((m) => m.id === String(message._id));
+      // DAYS[5] is Saturday 9 March 2030, in the week starting Monday 4 March.
+      expect(sent.link).toEqual({
+        url: `/rota/2030-03-04?home=${home._id}&shift=${over._id}`,
+        label: 'Open shift on rota',
+      });
     });
 
     test('only admins review the request', async () => {
